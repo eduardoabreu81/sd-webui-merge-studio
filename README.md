@@ -18,7 +18,7 @@
 
 Merge Studio brings the most useful model-management tools into a single Forge Neo tab. Merge compatible checkpoints, convert model precision, bake LoRAs and VAEs, inspect model metadata, save reusable recipes, and repair common quantization metadata issues without leaving the WebUI.
 
-Unlike traditional checkpoint mergers, Merge Studio can work with the quantized models that Forge Neo already knows how to load — including FP8, INT8, NVFP4, and ConvRot formats.
+Unlike traditional checkpoint mergers, Merge Studio can work with the quantized models that Forge Neo already knows how to load — including FP8, MXFP8, INT8 and INT8 ConvRot, NVFP4, W4A8 and W6A8 — and can write all of them, with the same layers kept at full precision as the official builds of the newer models.
 
 ---
 
