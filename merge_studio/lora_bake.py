@@ -25,6 +25,7 @@ from .aux_inspector import embedded_activation_text, magnitude_markers
 from .checkpoint_inspector import load_custom_vae_state_dict, read_safetensors_header
 from .forge_capabilities import vae_key_prefix_for_saving
 from .merge_precision import float32_source_storage, forced_lora_compute_dtype, fp32_notes, upcast_to_float32
+from .recipe_check import cached_sha256
 from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, debug_print, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, to_cpu_contiguous_state_dict
 from .precision_stats import dominant_float_dtype, match_dtype
 from .source_precision import round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
@@ -297,6 +298,7 @@ def bake_lora_into_checkpoint(
             applied.append(
                 {
                     "name": os.path.basename(lora_path),
+                    "sha256": cached_sha256(lora_path),
                     "strength": strength,
                     "activation_text": activation_text,
                     "activation_text_source": activation_text_source,

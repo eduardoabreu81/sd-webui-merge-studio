@@ -37,6 +37,7 @@ from .lora_bake import (
     _pick_device,
 )
 from .checkpoint_inspector import load_custom_vae_state_dict
+from .recipe_check import cached_sha256
 from .component_bundle import (
     ComponentSelection,
     ComponentValidationError,
@@ -200,6 +201,7 @@ def _build_metadata(
             merge_recipe["baked_loras"] = [
                 {
                     "name": a["name"],
+                    "sha256": a.get("sha256", ""),
                     "strength": a["strength"],
                     "activation_text": a.get("activation_text", ""),
                     "activation_text_source": a.get("activation_text_source", ""),
@@ -1013,6 +1015,7 @@ def merge_checkpoints(
                 applied_loras.append(
                     {
                         "name": os.path.basename(lora_path),
+                        "sha256": cached_sha256(lora_path),
                         "strength": strength,
                         "activation_text": activation_text,
                             "activation_text_source": activation_text_source,

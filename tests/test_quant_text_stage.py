@@ -147,9 +147,10 @@ class WiringTests(unittest.TestCase):
         ui = source("scripts", "merge_studio_ui.py")
         self.assertIn('"anima_extend_rule", "merge_precision", "quantize_text_stage",', ui)
         self.assertIn("anima_extend_rule, merge_precision, merge_text_stage,", ui)
-        self.assertIn("merge_precision,\n                        merge_text_stage,\n                        *[c for row in merge_component_rows", ui)
+        # The recipe-review gate follows it, then the variadic tail.
+        self.assertIn("merge_precision,\n                        merge_text_stage,\n                        recipe_review_state,\n                        recipe_review_ack,\n                        *[c for row in merge_component_rows", ui)
         handler = ui[ui.index("def merge_handler("):]
-        self.assertIn("merge_precision_label: str = MERGE_PRECISION_CHOICES[0][0],\n    quantize_text_stage: bool = False,\n    *component_and_lora_args", handler)
+        self.assertIn("merge_precision_label: str = MERGE_PRECISION_CHOICES[0][0],\n    quantize_text_stage: bool = False,\n    recipe_issues: list | None = None,\n    recipe_issues_ack: bool = False,\n    *component_and_lora_args", handler)
 
     def test_it_starts_off_and_hidden(self):
         ui = source("scripts", "merge_studio_ui.py")

@@ -26,3 +26,6 @@ docs/superpowers/
 
 # Test evidence and outputs: measurements, contact sheets, generated images.
 .local/
+
+# Hash cache for recipe checks: per machine, rebuilt on demand.
+.cache/

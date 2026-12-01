@@ -31,6 +31,7 @@ from merge_studio import (  # noqa: E402
     lora_tags,
     merge_modes,
     quant_repair,
+    recipe_check,
 )
 from merge_studio.architecture_guess import guess_architecture  # noqa: E402
 from merge_studio.cancellation import Cancelled, cancellable  # noqa: E402
@@ -643,6 +644,90 @@ def list_recipes() -> list[str]:
         return []
 
 
+def _recipe_pools() -> tuple[dict, dict, dict]:
+    """name -> path for the checkpoints, LoRAs and VAEs on this install."""
+    models = {}
+    for tile in sd_models.checkpoint_tiles():
+        info = sd_models.checkpoint_aliases.get(tile)
+        if info is not None:
+            models[tile] = info.filename
+    try:
+        loras = dict(lora_bake.available_loras())
+    except Exception:
+        loras = {}
+    try:
+        vaes = dict(available_vaes())
+    except Exception:
+        vaes = {}
+    return models, loras, vaes
+
+
+def _recipe_hasher():
+    """SHA-256 by path. A checkpoint Forge has already hashed is answered from
+    Forge's own record, so a model loaded before costs nothing to check."""
+    known = {}
+    for info in sd_models.checkpoints_list.values():
+        digest = getattr(info, "sha256", None)
+        if digest:
+            known[os.path.normcase(os.path.abspath(info.filename))] = digest
+
+    def hasher(path: str) -> str:
+        return known.get(os.path.normcase(os.path.abspath(path))) or recipe_check.cached_sha256(path)
+
+    return hasher
+
+
+_REVIEW_STYLE = {
+    recipe_check.STATUS_OK: ("#10b981", "&#10003; matches"),
+    recipe_check.STATUS_UNVERIFIED: ("#9ca3af", "&bull; found by name, not verified"),
+    recipe_check.STATUS_MOVED: ("#60a5fa", "&#8618; found elsewhere, selected"),
+    recipe_check.STATUS_CHANGED: ("#f59e0b", "&#9888; same name, different content"),
+    recipe_check.STATUS_MISSING: ("#ef4444", "&#10007; missing"),
+}
+
+
+def _recipe_review_html(recipe_name: str, saved_at: str, resolutions) -> str:
+    """A table of every file the recipe uses and what was found for it. It
+    stays on screen, unlike a toast, so the merge can be checked against it."""
+    counts = recipe_check.summary(resolutions)
+    blocking = counts[recipe_check.STATUS_CHANGED] + counts[recipe_check.STATUS_MISSING]
+    if blocking:
+        headline = (
+            f"<b style='color:#f59e0b;'>{blocking} file(s) differ from the recipe.</b> "
+            "A merge now would not be the one this recipe recorded; Merge will ask before running."
+        )
+    elif counts[recipe_check.STATUS_UNVERIFIED]:
+        headline = (
+            "<b style='color:#9ca3af;'>Loaded, matched by name only.</b> "
+            "This recipe was saved before file hashes were recorded. Save it again to record them."
+        )
+    else:
+        headline = "<b style='color:#10b981;'>Every file matches the recipe.</b>"
+
+    rows = []
+    for r in resolutions:
+        color, text = _REVIEW_STYLE[r.status]
+        name = html.escape(r.ingredient.name)
+        if r.status == recipe_check.STATUS_MOVED and r.name:
+            name += f" &rarr; <code>{html.escape(r.name)}</code>"
+        detail = f"<div style='color:#9ca3af;font-size:11px;'>{html.escape(r.detail)}</div>" if r.detail and r.status != recipe_check.STATUS_OK else ""
+        rows.append(
+            "<tr>"
+            f"<td style='padding:2px 8px 2px 0;white-space:nowrap;'>{html.escape(r.ingredient.label)}</td>"
+            f"<td style='padding:2px 8px 2px 0;'><code>{name}</code>{detail}</td>"
+            f"<td style='padding:2px 0;color:{color};white-space:nowrap;'>{text}</td>"
+            "</tr>"
+        )
+    saved = f" &middot; saved {html.escape(saved_at)}" if saved_at else ""
+    return (
+        "<div style='margin-top:6px;font-size:12px;line-height:1.5;'>"
+        f"<div>Loaded <code>{html.escape(recipe_name)}</code>{saved}</div>"
+        f"<div style='margin:4px 0;'>{headline}</div>"
+        + ("<table style='border-collapse:collapse;'>" + "".join(rows) + "</table>" if rows else "")
+        + "</div>"
+    )
+
+
 def save_recipe_handler(recipe_name: str, *values):
     """values: RECIPE_FIELDS in order, then MAX_LORAS dropdowns, then
     MAX_LORAS strengths, then the visible-row count."""
@@ -651,18 +736,39 @@ def save_recipe_handler(recipe_name: str, *values):
         rest = values[len(RECIPE_FIELDS):]
         dds, strengths, lora_count = rest[:MAX_LORAS], rest[MAX_LORAS:2 * MAX_LORAS], rest[2 * MAX_LORAS]
 
+        settings = dict(zip(RECIPE_FIELDS, scalars))
+        models, lora_pool, vae_pool = _recipe_pools()
+        hasher = _recipe_hasher()
+
+        # Each file is recorded with its hash and size, so loading can tell a
+        # moved file from a missing one and a replaced file from the original.
+        files = {}
+        for field in _MODEL_SLOT_LABELS:
+            name = settings.get(field)
+            if name and name in models:
+                files[field] = {"name": name, **recipe_check.fingerprint(models[name], hasher)}
+        vae_name = settings.get("bake_vae")
+        if vae_name and vae_name in vae_pool:
+            files["bake_vae"] = {"name": vae_name, **recipe_check.fingerprint(vae_pool[vae_name], hasher)}
+
+        loras = []
+        for dd, st in zip(dds, strengths):
+            if not dd or dd == NONE_LABEL:
+                continue
+            entry = {"name": dd, "strength": float(st)}
+            if dd in lora_pool:
+                entry.update(recipe_check.fingerprint(lora_pool[dd], hasher))
+            loras.append(entry)
+
         recipe = {
             "_meta": {
                 "extension": "sd-webui-merge-studio",
                 "recipe_version": RECIPE_VERSION,
                 "saved_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
             },
-            "settings": dict(zip(RECIPE_FIELDS, scalars)),
-            "loras": [
-                {"name": dd, "strength": float(st)}
-                for dd, st in zip(dds, strengths)
-                if dd and dd != NONE_LABEL
-            ],
+            "settings": settings,
+            "files": files,
+            "loras": loras,
             "lora_slots": int(lora_count or 1),
         }
         path = _recipe_path(recipe_name)
@@ -681,9 +787,11 @@ def save_recipe_handler(recipe_name: str, *values):
 
 def load_recipe_handler(recipe_name: str):
     """Returns updates for every merge-tab control, in the same order the
-    outputs list is wired. Values naming a model or LoRA that isn't installed
-    here are left alone and reported, so a recipe from another machine still
-    restores everything else."""
+    outputs list is wired. Each model and LoRA is looked up by name and then
+    by content (see `recipe_check`): a moved file is selected under its new
+    name, and one that is missing or has changed is reported in a review table
+    and armed in the merge gate, so a recipe from another machine still
+    restores everything else without hiding what differs."""
     blank = (
         [gr.update() for _ in RECIPE_FIELDS]
         + [gr.update() for _ in range(2 * MAX_LORAS)]
@@ -699,39 +807,62 @@ def load_recipe_handler(recipe_name: str):
             recipe = json.load(f)
         settings = recipe.get("settings", {}) or {}
         loras = recipe.get("loras", []) or []
+        files = recipe.get("files", {}) or {}
 
-        checkpoints = set(sd_models.checkpoint_tiles())
-        lora_names = {c[1] if isinstance(c, tuple) else c for c in _lora_choices()}
-        vae_names = set(_vae_choices())
-        missing = []
+        models, lora_pool, vae_pool = _recipe_pools()
+        hasher = _recipe_hasher()
+        resolutions = []
 
-        def pick(key, valid=None, label=None):
-            if key not in settings:
-                return gr.update()
-            val = settings[key]
-            if valid is not None and val and val not in valid:
-                missing.append(f"{label or key}: {val}")
-                return gr.update()
-            return gr.update(value=val)
+        def check(field, label, pool):
+            """Resolves a file-bearing setting by name, then by content."""
+            val = settings.get(field)
+            if not val:
+                return gr.update(value=val) if field in settings else gr.update()
+            stored = files.get(field) or {}
+            same = stored.get("name") == val
+            ingredient = recipe_check.Ingredient(
+                label=label,
+                name=val,
+                sha256=(stored.get("sha256") or "") if same else "",
+                size=int(stored.get("size") or 0) if same else 0,
+            )
+            r = recipe_check.resolve(ingredient, pool, hasher)
+            resolutions.append(r)
+            return gr.update(value=r.name) if r.name else gr.update()
 
         scalar_updates = []
         for field in RECIPE_FIELDS:
             if field in _MODEL_SLOT_LABELS:
-                scalar_updates.append(pick(field, checkpoints, _MODEL_SLOT_LABELS[field]))
-            elif field == "bake_vae":
-                scalar_updates.append(pick(field, vae_names, "Bake VAE"))
+                scalar_updates.append(check(field, _MODEL_SLOT_LABELS[field], models))
+            elif field == "bake_vae" and settings.get(field) not in (None, ORIGINAL_VAE_LABEL, NO_VAE_LABEL):
+                scalar_updates.append(check(field, "Bake VAE", vae_pool))
+            elif field in settings:
+                scalar_updates.append(gr.update(value=settings[field]))
             else:
-                scalar_updates.append(pick(field))
+                scalar_updates.append(gr.update())
 
         dd_updates = [gr.update(value=NONE_LABEL) for _ in range(MAX_LORAS)]
         st_updates = [gr.update(value=1.0) for _ in range(MAX_LORAS)]
         for i, entry in enumerate(loras[:MAX_LORAS]):
             name = entry.get("name")
-            if name and name not in lora_names:
-                missing.append(f"LoRA: {name}")
+            if not name:
                 continue
-            dd_updates[i] = gr.update(value=name)
-            st_updates[i] = gr.update(value=float(entry.get("strength", 1.0)))
+            strength = float(entry.get("strength", 1.0))
+            r = recipe_check.resolve(
+                recipe_check.Ingredient(
+                    label=f"LoRA {i + 1} ({strength:g})",
+                    name=name,
+                    sha256=entry.get("sha256") or "",
+                    size=int(entry.get("size") or 0),
+                ),
+                lora_pool,
+                hasher,
+            )
+            resolutions.append(r)
+            if not r.name:
+                continue
+            dd_updates[i] = gr.update(value=r.name)
+            st_updates[i] = gr.update(value=strength)
 
         slots = max(1, min(MAX_LORAS, int(recipe.get("lora_slots", 1) or 1), max(len(loras), 1)))
         row_updates = [gr.update(visible=(i < slots)) for i in range(MAX_LORAS)]
@@ -744,17 +875,13 @@ def load_recipe_handler(recipe_name: str):
             # still loads; the picker keeps whatever is selected.
             mode = merge_modes.MERGE_MODES_BY_KEY[merge_modes.INTERP_WEIGHTED_SUM]
 
-        if missing:
-            gr.Warning("Not found on this install, left unchanged: " + "; ".join(missing), duration=10)
-            note = (
-                "<div style='margin-top:6px;font-size:12px;color:#f59e0b;'>Loaded, but not found here: "
-                + "; ".join(missing)
-                + "</div>"
-            )
+        issues = recipe_check.blocking_issues(resolutions)
+        if issues:
+            gr.Warning(f"{len(issues)} file(s) differ from the recipe. See the review under Save / Load Recipe.", duration=10)
         else:
             gr.Info(f"Recipe loaded: {recipe_name}", duration=4)
-            saved_at = (recipe.get("_meta") or {}).get("saved_at", "")
-            note = f"<div style='margin-top:6px;font-size:12px;color:#10b981;'>Loaded <code>{recipe_name}</code>{' &middot; saved ' + saved_at if saved_at else ''}</div>"
+        saved_at = (recipe.get("_meta") or {}).get("saved_at", "")
+        note = _recipe_review_html(recipe_name, saved_at, resolutions)
 
         return (
             scalar_updates + dd_updates + st_updates + [slots] + row_updates
@@ -776,10 +903,13 @@ def load_recipe_handler(recipe_name: str):
                 ),
             ]
             + [note]
+            # The merge gate: what differs, and the "merge anyway" box, shown
+            # only when there is something to confirm and unticked on every load.
+            + [issues, gr.update(value=False, visible=bool(issues))]
         )
     except Exception as e:
         gr.Warning(str(e), duration=8)
-        return blank + [_err_html(e)]
+        return blank + [_err_html(e), gr.update(), gr.update()]
 
 
 def merge_update_method(value: str):
@@ -1040,6 +1170,8 @@ def merge_handler(
     bake_vae_label: str = ORIGINAL_VAE_LABEL,
     merge_precision_label: str = MERGE_PRECISION_CHOICES[0][0],
     quantize_text_stage: bool = False,
+    recipe_issues: list | None = None,
+    recipe_issues_ack: bool = False,
     *component_and_lora_args,
 ):
     # One variadic, split at a known boundary: the component rows come first
@@ -1051,6 +1183,17 @@ def merge_handler(
     if not primary_name:
         gr.Warning("Select a Primary Model (A).")
         return gr.update(), "<div>Select a Primary Model (A).</div>"
+    if recipe_issues and not recipe_issues_ack:
+        # The loaded recipe names files that are missing or have changed. The
+        # merge would run, just not as the recipe recorded it -- so it waits
+        # for an explicit yes instead of a toast that may have gone unseen.
+        gr.Warning("The loaded recipe has missing or changed files. Review them, then tick 'Merge anyway'.", duration=8)
+        items = "".join(f"<li><code>{html.escape(str(i))}</code></li>" for i in recipe_issues)
+        return gr.update(), (
+            "<div style='color:#f59e0b;'>Not merged: the loaded recipe has files that are missing or "
+            f"differ from when it was saved.<ul style='margin:4px 0 4px 18px;'>{items}</ul>"
+            "Tick <b>Merge anyway</b> above the Merge button to go ahead with the form as it is.</div>"
+        )
     try:
         component_selections = _parse_component_args(component_args)
         declared = tuple(
@@ -2055,7 +2198,8 @@ def create_merge_studio_tab():
                 with gr.Accordion("Save / Load Recipe", open=False):
                     gr.Markdown(
                         "Store every setting on this tab as a JSON file so a bake can be repeated or tweaked later. "
-                        "Loading a recipe that names a model or LoRA you don't have leaves that field untouched and tells you which."
+                        "Each model and LoRA is saved with its hash: loading finds files that were moved or renamed, "
+                        "and lists any that are missing or were replaced by a different version under the same name."
                     )
                     with gr.Row():
                         recipe_dropdown = gr.Dropdown(label="Saved recipes", choices=list_recipes(), value=None, scale=3)
@@ -2065,6 +2209,17 @@ def create_merge_studio_tab():
                         recipe_name = gr.Textbox(label="Save as", placeholder="e.g. anima-turbo-bake", scale=3)
                         recipe_save_btn = gr.Button("Save", variant="secondary", scale=1)
                     recipe_status = gr.HTML("")
+
+                # The merge gate. Set by loading a recipe: the files it names
+                # that are missing or have changed. The box sits right above
+                # the Merge button and only appears when there is something
+                # to confirm.
+                recipe_review_state = gr.State(value=None)
+                recipe_review_ack = gr.Checkbox(
+                    label="Merge anyway: the loaded recipe has missing or changed files (see Save / Load Recipe)",
+                    value=False,
+                    visible=False,
+                )
 
                 recipe_scalars = [
                     merge_primary, merge_secondary, merge_tertiary,
@@ -2094,6 +2249,7 @@ def create_merge_studio_tab():
                             secondary_col, tertiary_col, merge_beta, merge_seed,
                             merge_mode_html, block_weights_accordion,
                             merge_block_profile, recipe_status,
+                            recipe_review_state, recipe_review_ack,
                         ]
                     ),
                     queue=False,
@@ -2151,6 +2307,16 @@ def create_merge_studio_tab():
                     show_progress=False,
                 )
 
+                # Clear All empties the form, so nothing is left for the gate
+                # to compare against.
+                merge_clear_btn.click(
+                    fn=lambda: (None, gr.update(value=False, visible=False)),
+                    inputs=[],
+                    outputs=[recipe_review_state, recipe_review_ack],
+                    queue=False,
+                    show_progress=False,
+                )
+
                 merge_btn.click(fn=lambda: "", outputs=[merge_html], queue=False, show_progress=False).then(
                     fn=call_queue.wrap_gradio_gpu_call(merge_handler, extra_outputs=lambda: [gr.skip()]),
                     js="checkpointDoctorMergeProgress",
@@ -2179,6 +2345,8 @@ def create_merge_studio_tab():
                         merge_bake_vae,
                         merge_precision,
                         merge_text_stage,
+                        recipe_review_state,
+                        recipe_review_ack,
                         *[c for row in merge_component_rows for c in row],
                         *[c for pair in merge_lora_rows for c in pair],
                     ],

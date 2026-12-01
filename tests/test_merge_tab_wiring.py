@@ -354,3 +354,28 @@ class ExtractTabIsOffByDefaultTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecipeReviewGateTests(unittest.TestCase):
+    """Loading a recipe arms the merge gate; Merge reads it. Both ends are
+    wired by position, so both are checked here."""
+
+    def setUp(self):
+        self.source = ui_source()
+
+    def test_loading_a_recipe_sets_the_gate_after_the_status_panel(self):
+        chain = self.source[self.source.index("recipe_load_btn.click("):]
+        chain = chain[: chain.index(").then(")]
+        self.assertIn("recipe_status,\n                            recipe_review_state, recipe_review_ack,", chain)
+        handler = self.source[self.source.index("def load_recipe_handler("):]
+        handler = handler[: handler.index("\ndef ")]
+        self.assertIn("+ [issues, gr.update(value=False, visible=bool(issues))]", handler)
+        self.assertIn("return blank + [_err_html(e), gr.update(), gr.update()]", handler)
+
+    def test_merge_receives_the_gate_and_stops_without_the_box_ticked(self):
+        inputs = bracketed(self.source, "js=\"checkpointDoctorMergeProgress\",\n                    inputs=[")
+        self.assertEqual(inputs[inputs.index("merge_text_stage") + 1 : inputs.index("merge_text_stage") + 3],
+                         ["recipe_review_state", "recipe_review_ack"])
+        handler = self.source[self.source.index("def merge_handler("):]
+        handler = handler[: handler.index("checkpoint_merge.merge_checkpoints(")]
+        self.assertIn("if recipe_issues and not recipe_issues_ack:", handler)
