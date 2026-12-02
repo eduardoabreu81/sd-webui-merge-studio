@@ -379,3 +379,33 @@ class RecipeReviewGateTests(unittest.TestCase):
         handler = self.source[self.source.index("def merge_handler("):]
         handler = handler[: handler.index("checkpoint_merge.merge_checkpoints(")]
         self.assertIn("if recipe_issues and not recipe_issues_ack:", handler)
+
+
+class JsEventInputsTests(unittest.TestCase):
+    """In Gradio 4.40 a gr.State among the inputs of an event that runs a JS
+    function first shifts every later value by one position. On the Merge
+    button that made the hidden component rows receive the 'Merge anyway'
+    checkbox and the precision labels as slot names, so every merge stopped
+    with "Select FALSE, SAME AS COMPONENT SOURCE ...", even in UNet only."""
+
+    def test_no_js_event_takes_a_state_as_input(self):
+        source = ui_source()
+        states = {
+            node.targets[0].id
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and getattr(node.value.func, "attr", "") == "State"
+        }
+        self.assertIn("lora_count_state", states, "the State scan found nothing")
+        position = source.find('js="')
+        checked = 0
+        while position != -1:
+            rest = source[position:]
+            inputs = bracketed(rest, "inputs=[")
+            names = {name.lstrip("*").strip() for name in inputs}
+            self.assertFalse(names & states, f"State in a js event's inputs: {names & states}")
+            checked += 1
+            position = source.find('js="', position + 1)
+        self.assertGreaterEqual(checked, 2)

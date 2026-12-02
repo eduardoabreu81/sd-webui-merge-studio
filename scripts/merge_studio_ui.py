@@ -2214,7 +2214,13 @@ def create_merge_studio_tab():
                 # that are missing or have changed. The box sits right above
                 # the Merge button and only appears when there is something
                 # to confirm.
-                recipe_review_state = gr.State(value=None)
+                #
+                # A hidden JSON rather than gr.State: the Merge button runs a
+                # JS function first, and in Gradio 4.40 a State among the
+                # inputs of such an event shifts every later value by one
+                # position, so the component rows received the checkbox and
+                # the format labels as slot names.
+                recipe_review_state = gr.JSON(value=None, visible=False)
                 recipe_review_ack = gr.Checkbox(
                     label="Merge anyway: the loaded recipe has missing or changed files (see Save / Load Recipe)",
                     value=False,
