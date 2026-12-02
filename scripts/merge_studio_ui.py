@@ -2280,7 +2280,9 @@ def create_merge_studio_tab():
                 with gr.Row():
                     merge_btn = gr.Button("Merge / Process", variant="primary", scale=4)
                     merge_clear_btn = gr.Button("Clear All", variant="secondary", scale=1)
-                    merge_cancel_btn = gr.Button("Cancel", variant="stop", scale=1)
+                    # Only on screen while a merge runs: shown by the first step
+                    # of the Merge click, hidden again by its last.
+                    merge_cancel_btn = gr.Button("Cancel", variant="stop", scale=1, visible=False)
                 gr.Markdown(
                     "Cancel stops at the next step and saves nothing. A step already "
                     "running (loading a model, materializing LoRAs) finishes first, "
@@ -2323,7 +2325,12 @@ def create_merge_studio_tab():
                     show_progress=False,
                 )
 
-                merge_btn.click(fn=lambda: "", outputs=[merge_html], queue=False, show_progress=False).then(
+                merge_btn.click(
+                    fn=lambda: ("", gr.update(visible=True)),
+                    outputs=[merge_html, merge_cancel_btn],
+                    queue=False,
+                    show_progress=False,
+                ).then(
                     fn=call_queue.wrap_gradio_gpu_call(merge_handler, extra_outputs=lambda: [gr.skip()]),
                     js="checkpointDoctorMergeProgress",
                     inputs=[
@@ -2357,6 +2364,13 @@ def create_merge_studio_tab():
                         *[c for pair in merge_lora_rows for c in pair],
                     ],
                     outputs=[merge_primary, merge_html],
+                    show_progress=False,
+                ).then(
+                    # .then runs however the step before it ended: finished,
+                    # cancelled, refused by the recipe gate or failed.
+                    fn=lambda: gr.update(visible=False),
+                    outputs=[merge_cancel_btn],
+                    queue=False,
                     show_progress=False,
                 )
 

@@ -381,6 +381,33 @@ class RecipeReviewGateTests(unittest.TestCase):
         self.assertIn("if recipe_issues and not recipe_issues_ack:", handler)
 
 
+class CancelButtonTests(unittest.TestCase):
+    """Cancel is only on screen while a merge runs. It used to stay there
+    after every merge, offering to stop a job that had already ended."""
+
+    def setUp(self):
+        self.source = ui_source()
+        chain = self.source[self.source.index("merge_btn.click("):]
+        self.chain = chain[: chain.index('with gr.Tab("Quant Format Doctor")')]
+
+    def test_it_starts_hidden(self):
+        button = self.source[self.source.index('merge_cancel_btn = gr.Button("Cancel"'):]
+        self.assertIn("visible=False", button[: button.index("\n")])
+
+    def test_the_first_step_of_merge_shows_it(self):
+        first = self.chain[: self.chain.index(").then(")]
+        self.assertIn('fn=lambda: ("", gr.update(visible=True))', first)
+        self.assertIn("outputs=[merge_html, merge_cancel_btn]", first)
+
+    def test_a_step_after_the_merge_hides_it_again(self):
+        handler = self.chain.index("merge_handler")
+        last = self.chain[self.chain.index(").then(", handler):]
+        self.assertIn("fn=lambda: gr.update(visible=False)", last)
+        self.assertIn("outputs=[merge_cancel_btn]", last)
+        # .then, not .success: a cancelled or failed merge must hide it too.
+        self.assertNotIn(".success(", self.chain)
+
+
 class JsEventInputsTests(unittest.TestCase):
     """In Gradio 4.40 a gr.State among the inputs of an event that runs a JS
     function first shifts every later value by one position. On the Merge
