@@ -8,7 +8,7 @@
 
 [![Forge Neo](https://img.shields.io/badge/Forge-Neo-blue)](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)
 [![Gradio](https://img.shields.io/badge/Gradio-4.x-orange)](https://gradio.app/)
-[![Version](https://img.shields.io/badge/Version-0.6.0-brightgreen)](https://github.com/eduardoabreu81/sd-webui-merge-studio/releases)
+[![Version](https://img.shields.io/badge/Version-0.7.0-brightgreen)](https://github.com/eduardoabreu81/sd-webui-merge-studio/releases)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Wiki](https://img.shields.io/badge/📖-Wiki-blueviolet)](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki)
 
@@ -35,14 +35,23 @@ Unlike traditional checkpoint mergers, Merge Studio can work with the quantized 
 
 ## 🆕 What's New
 
-### v0.6.0 - FLUX.2 [klein] and Iris-Z Quantization
+### v0.7.0 - Recipes Checked by Hash
 
-- **FLUX.2 quantization profile** - INT8 ConvRot and W4A8 builds of FLUX.2 [klein] 9B and Iris-Z, quantizing the same layers as the published official builds
-- **Iris-Z recognised** - named in the inspectors, and FLUX.2 [klein] and Iris-Z listed among the newer models
+- **Recipes remember each file by its hash** - the SHA-256 and size of every model, LoRA and Bake VAE are saved, so a file you moved or renamed is found and selected when the recipe loads
+- **Changed or missing files stay on screen** - they are listed in a review table, and Merge waits until you tick **Merge anyway**. Older recipes still load by name
+- **Baked LoRAs record their SHA-256** in the checkpoint's `baked_loras` metadata
+- **Cancel shows only while a merge is running**, instead of staying on screen after every merge
 
 ---
 
 ## 📖 Changelog
+
+### v0.7.0 - Recipes Checked by Hash
+
+- **Recipes remember each file by its hash** - the SHA-256 and size of every model, LoRA and Bake VAE are saved, so a file you moved or renamed is found and selected when the recipe loads
+- **Changed or missing files stay on screen** - they are listed in a review table, and Merge waits until you tick **Merge anyway**. Older recipes still load by name
+- **Baked LoRAs record their SHA-256** in the checkpoint's `baked_loras` metadata
+- **Cancel shows only while a merge is running**, instead of staying on screen after every merge
 
 ### v0.6.0 - FLUX.2 [klein] and Iris-Z Quantization
 
