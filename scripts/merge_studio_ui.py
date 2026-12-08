@@ -1466,6 +1466,22 @@ def _lora_output_dir() -> str:
     return os.path.join(getattr(shared, "models_path", "models"), "Lora")
 
 
+def _one_output(handler):
+    """Adapt a handler that returns one HTML string to Forge's GPU wrapper.
+
+    `call_queue.wrap_gradio_call_no_job` treats a handler's return as the list
+    of outputs -- `list(res)` -- and appends "Time taken" to the last one. A
+    bare string became a list of characters, and the page showed the result
+    as every character of its HTML separated by commas. One output, so one
+    item in a tuple.
+    """
+    def run(*args, **kwargs):
+        return (handler(*args, **kwargs),)
+
+    run.__name__ = handler.__name__
+    return run
+
+
 def _suggested_extract_name(original: str, tuned: str, rank: int) -> str:
     """A filename that says what the file is without being opened."""
     def stem(name: str) -> str:
@@ -2511,7 +2527,7 @@ def create_merge_studio_tab():
                     )
 
                 extract_btn.click(fn=lambda: "", outputs=[extract_result], queue=False, show_progress=False).then(
-                    fn=call_queue.wrap_gradio_gpu_call(extract_run_handler, extra_outputs=lambda: [gr.skip()]),
+                    fn=call_queue.wrap_gradio_gpu_call(_one_output(extract_run_handler), extra_outputs=[]),
                     # Without it the run reported progress to Forge and nothing
                     # on the page asked: a long extraction showed no sign of life.
                     js="mergeStudioExtractProgress",
@@ -2652,7 +2668,7 @@ def create_merge_studio_tab():
                     fn=lambda: "", outputs=[lora_merge_result], queue=False, show_progress=False
                 ).then(
                     fn=call_queue.wrap_gradio_gpu_call(
-                        lora_merge_run_handler, extra_outputs=lambda: [gr.skip()]
+                        _one_output(lora_merge_run_handler), extra_outputs=[]
                     ),
                     js="mergeStudioLoraMergeProgress",
                     inputs=[dummy_component] + _merge_source_inputs

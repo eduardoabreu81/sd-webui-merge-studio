@@ -458,3 +458,32 @@ class LongRunsShowProgressTests(unittest.TestCase):
         self.assertIn('"merge_studio_extract_panel"', script)
         self.assertIn("function mergeStudioLoraMergeProgress()", script)
         self.assertIn('"merge_studio_lora_merge_panel"', script)
+
+
+class SingleOutputHandlersTests(unittest.TestCase):
+    """Forge's GPU wrapper calls `list()` on what a handler returns.
+
+    Extract LoRA and LoRA Merge returned a bare HTML string, which became a
+    list of characters: the result appeared as its own HTML, one character
+    at a time, separated by commas.
+    """
+
+    def test_single_output_handlers_are_adapted(self):
+        source = ui_source()
+        self.assertIn("wrap_gradio_gpu_call(_one_output(extract_run_handler), extra_outputs=[])", source)
+        self.assertIn("_one_output(lora_merge_run_handler), extra_outputs=[]", source)
+
+    def test_the_adapter_returns_one_item(self):
+        tree = ast.parse(ui_source())
+        adapter = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_one_output"
+        )
+        namespace = {}
+        exec(compile(ast.Module(body=[adapter], type_ignores=[]), "<adapter>", "exec"), namespace)
+
+        def handler(_id):
+            return "<div>Saved</div>"
+
+        result = list(namespace["_one_output"](handler)("task(1)"))
+        self.assertEqual(result, ["<div>Saved</div>"])
