@@ -435,3 +435,26 @@ class JsEventInputsTests(unittest.TestCase):
             checked += 1
             position = source.find('js="', position + 1)
         self.assertGreaterEqual(checked, 2)
+
+
+class LongRunsShowProgressTests(unittest.TestCase):
+    """Every long action on a GPU call draws a progress bar.
+
+    The extraction reported its progress to Forge from the start, but its button
+    had no script asking for it, so a run of many minutes showed nothing at all
+    until it ended. LoRA merge had the same gap.
+    """
+
+    def test_extraction_and_lora_merge_ask_for_progress(self):
+        source = ui_source()
+        self.assertIn('js="mergeStudioExtractProgress"', source)
+        self.assertIn('js="mergeStudioLoraMergeProgress"', source)
+        self.assertIn('elem_id="merge_studio_extract_panel"', source)
+        self.assertIn('elem_id="merge_studio_lora_merge_panel"', source)
+
+    def test_the_scripts_exist_and_target_those_panels(self):
+        script = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "javascript", "merge_studio.js"), encoding="utf-8").read()
+        self.assertIn("function mergeStudioExtractProgress()", script)
+        self.assertIn('"merge_studio_extract_panel"', script)
+        self.assertIn("function mergeStudioLoraMergeProgress()", script)
+        self.assertIn('"merge_studio_lora_merge_panel"', script)

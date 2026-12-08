@@ -362,9 +362,12 @@ def convert_module_tree_precision(
     overrides: dict[str, torch.Tensor] = {}
     debug_print(f"Starting precision conversion to '{output_format}' ({total} layers)...")
     for i, (name, module) in enumerate(targets):
+        # A caller with a progress callback draws its own console bar from it,
+        # so a line per layer here would only push that bar off the screen.
         if progress_cb:
             progress_cb(i + 1, total, name)
-        debug_print(f"Converting layer ({i + 1}/{total}): {name}")
+        else:
+            debug_print(f"Converting layer ({i + 1}/{total}): {name}")
         float_w = weight_as_float(module)
         set_module_weight(module, float_w, target_format=output_format, quant_input_dtype=quant_input_dtype)
         _quantized_weight_state_dict(module, overrides, f"{name}.")

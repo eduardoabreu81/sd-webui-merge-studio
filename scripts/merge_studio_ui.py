@@ -35,6 +35,7 @@ from merge_studio import (  # noqa: E402
 )
 from merge_studio.architecture_guess import guess_architecture  # noqa: E402
 from merge_studio.cancellation import Cancelled, cancellable  # noqa: E402
+from merge_studio.console_progress import ConsoleProgress  # noqa: E402
 from merge_studio.checkpoint_inspector import (  # noqa: E402
     available_vaes,
     format_badges_html,
@@ -292,7 +293,7 @@ def repair_handler(id_task, checkpoint_name: str, mode: str, new_filename: str):
     try:
         path = _checkpoint_path(checkpoint_name)
 
-        last_printed_decile = [-1]
+        console = ConsoleProgress("tensors")
 
         def progress_cb(done, total):
             if total:
@@ -300,10 +301,7 @@ def repair_handler(id_task, checkpoint_name: str, mode: str, new_filename: str):
                 shared.state.textinfo = f"Repairing {os.path.basename(path)}: {pct:.0f}%"
                 shared.state.sampling_steps = 100
                 shared.state.sampling_step = int(pct)
-                decile = int(pct) // 10
-                if decile != last_printed_decile[0]:
-                    last_printed_decile[0] = decile
-                    debug_print(f"[fix] {os.path.basename(path)}: {pct:.0f}%")
+                console.update(f"Repairing {os.path.basename(path)}", done, total)
 
         if mode == "inplace":
             result = quant_repair.repair_in_place(path, progress_cb=progress_cb)
@@ -433,8 +431,11 @@ def _make_progress_cb(tag: str):
     shared.state.sampling_steps = 100
     shared.state.sampling_step = 0
 
+    # One console bar per counted phase instead of a line per layer.
+    console = ConsoleProgress("layers")
+
     def progress_cb(msg):
-        debug_print(f"[{tag}] {msg}")
+        console.message(msg)
         shared.state.job_count = 1
         shared.state.textinfo = str(msg)
         if "(" in msg and "/" in msg and ")" in msg:
@@ -1542,21 +1543,29 @@ def extract_run_handler(
         if os.path.exists(output_path):
             raise ValueError(f"{name} already exists; pick another name.")
 
+        # The console too: it is where a long run is watched from when the page
+        # is on another machine, or was reloaded mid-run.
+        console = ConsoleProgress("modules")
+
         def progress_cb(done, total, key):
             if not total:
                 return
             pct = 100 * done / total
-            shared.state.textinfo = f"Extracting {name}: {pct:.0f}%"
+            shared.state.textinfo = f"Extracting {name}: module {done} of {total}"
             shared.state.sampling_steps = 100
             shared.state.sampling_step = int(pct)
+            console.update(f"Extracting {name}", done, total)
 
-        result = lora_extract.extract_lora(
-            plan,
-            output_path,
-            min_diff=float(min_diff),
-            device=device,
-            progress_cb=progress_cb,
-        )
+        try:
+            result = lora_extract.extract_lora(
+                plan,
+                output_path,
+                min_diff=float(min_diff),
+                device=device,
+                progress_cb=progress_cb,
+            )
+        finally:
+            console.close()
     except Exception as e:
         return _err_html(e)
 
@@ -1697,6 +1706,8 @@ def lora_merge_run_handler(id_task, *args):
         if os.path.exists(output_path):
             raise ValueError(f"{name} already exists; pick another name.")
 
+        console = ConsoleProgress("modules")
+
         def progress_cb(done, total, key):
             if not total:
                 return
@@ -1704,10 +1715,14 @@ def lora_merge_run_handler(id_task, *args):
             shared.state.textinfo = f"Merging into {name}: {pct:.0f}%"
             shared.state.sampling_steps = 100
             shared.state.sampling_step = int(pct)
+            console.update(f"Merging into {name}", done, total)
 
-        result = lora_merge.merge_loras(
-            plan, output_path, device=device, progress_cb=progress_cb
-        )
+        try:
+            result = lora_merge.merge_loras(
+                plan, output_path, device=device, progress_cb=progress_cb
+            )
+        finally:
+            console.close()
     except Exception as e:
         return _err_html(e)
 
@@ -2477,7 +2492,9 @@ def create_merge_studio_tab():
                     label="Save as", placeholder="picked automatically from the two model names"
                 )
                 extract_btn = gr.Button("Extract LoRA", variant="primary")
-                extract_result = gr.HTML("")
+                # The panel the progress bar is drawn into (javascript/merge_studio.js).
+                with gr.Group(elem_id="merge_studio_extract_panel"):
+                    extract_result = gr.HTML("")
 
                 _extract_inputs = [
                     extract_original, extract_tuned, extract_rank, extract_conv_rank, extract_dtype,
@@ -2495,6 +2512,9 @@ def create_merge_studio_tab():
 
                 extract_btn.click(fn=lambda: "", outputs=[extract_result], queue=False, show_progress=False).then(
                     fn=call_queue.wrap_gradio_gpu_call(extract_run_handler, extra_outputs=lambda: [gr.skip()]),
+                    # Without it the run reported progress to Forge and nothing
+                    # on the page asked: a long extraction showed no sign of life.
+                    js="mergeStudioExtractProgress",
                     inputs=[
                         dummy_component, extract_original, extract_tuned, extract_rank,
                         extract_conv_rank, extract_dtype, extract_device, extract_min_diff,
@@ -2611,7 +2631,8 @@ def create_merge_studio_tab():
                     label="Save as", placeholder="picked automatically from the LoRA names"
                 )
                 lora_merge_btn = gr.Button("Merge LoRAs", variant="primary")
-                lora_merge_result = gr.HTML("")
+                with gr.Group(elem_id="merge_studio_lora_merge_panel"):
+                    lora_merge_result = gr.HTML("")
 
                 _merge_source_inputs = (
                     [dd for dd, _ in lora_merge_rows]
@@ -2633,6 +2654,7 @@ def create_merge_studio_tab():
                     fn=call_queue.wrap_gradio_gpu_call(
                         lora_merge_run_handler, extra_outputs=lambda: [gr.skip()]
                     ),
+                    js="mergeStudioLoraMergeProgress",
                     inputs=[dummy_component] + _merge_source_inputs
                     + [lora_merge_device, lora_merge_filename],
                     outputs=[lora_merge_result],

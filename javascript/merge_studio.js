@@ -130,3 +130,10 @@ function mergeStudioFixProgress() {
     return _checkpointDoctorSubmit("merge_studio_fix_panel", arguments);
 }
 
+function mergeStudioExtractProgress() {
+    return _checkpointDoctorSubmit("merge_studio_extract_panel", arguments);
+}
+
+function mergeStudioLoraMergeProgress() {
+    return _checkpointDoctorSubmit("merge_studio_lora_merge_panel", arguments);
+}
