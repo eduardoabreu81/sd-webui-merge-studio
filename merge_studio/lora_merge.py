@@ -28,6 +28,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import lora_arch
 from .aux_inspector import _lora_algorithm, _lora_block_info
 from .checkpoint_inspector import _esc, read_safetensors_header
 
@@ -102,6 +103,8 @@ class SourceLora:
     modules: int
     ranks: dict[int, int]
     refusals: list[str] = field(default_factory=list)
+    #: `lora_arch` labels for this file ("moss", "krea", ...), empty if unknown.
+    architectures: frozenset = frozenset()
 
     @property
     def uniform_rank(self) -> int | None:
@@ -219,6 +222,7 @@ def _describe_source(path: str, weight: float) -> SourceLora:
         modules=len(paired),
         ranks=ranks,
         refusals=refusals,
+        architectures=lora_arch.classify_file(path),
     )
 
 
@@ -441,6 +445,12 @@ def merge_metadata(plan: MergePlan) -> dict[str, str]:
     generations = {s.generation for s in plan.sources if s.generation}
     if len(generations) == 1:
         metadata["anima_generation"] = str(next(iter(generations)))
+    # Named only when every source agrees on one architecture; a plan mixing
+    # families says nothing rather than borrowing one source's name.
+    shared = None
+    for source in plan.sources:
+        shared = set(source.architectures) if shared is None else shared & source.architectures
+    metadata.update(lora_arch.architecture_metadata(shared))
     return {k: str(v) for k, v in metadata.items()}
 
 

@@ -316,6 +316,11 @@ def _extraction_info(metadata: dict[str, Any]) -> dict[str, Any] | None:
         "subtraction_dtype": metadata.get("subtraction_dtype", ""),
         "output_dtype": metadata.get("output_dtype", ""),
         "rank": metadata.get("rank", ""),
+        # Which two checkpoints, and what they are: the answer to "what is this
+        # a difference of", which the fields above only describe the mechanics of.
+        "architecture": metadata.get("architecture", ""),
+        "base_model": metadata.get("base_model", ""),
+        "target_model": metadata.get("target_model", ""),
     }
 
 
@@ -938,6 +943,16 @@ def format_lora_dashboard_html(info: dict[str, Any]) -> str:
             f"<div style='{_CARD} margin-top:10px;'>"
             f"<div style='font-weight:bold; font-size:12px; margin-bottom:6px;'>"
             f"Produced by extraction, not training</div>"
+            + (
+                _row("Architecture", _esc(ext["architecture"]))
+                if ext.get("architecture") and ext["architecture"] != "unknown"
+                else ""
+            )
+            + (
+                _row("Difference of", f"<code>{_esc(ext['target_model'])}</code> &minus; <code>{_esc(ext['base_model'])}</code>")
+                if ext.get("base_model") and ext.get("target_model")
+                else ""
+            )
             + _row("Format / mode", f"<code>{_esc(ext['format'])}</code> / <code>{_esc(ext['mode'])}</code>")
             + (
                 _row("Taken from", f"<code>{_esc(ext['base_prefix'])}</code> &rarr; <code>{_esc(ext['target_prefix'])}</code>")

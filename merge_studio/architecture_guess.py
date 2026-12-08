@@ -166,6 +166,58 @@ _DETECTOR_LABELS = {
     # FLUX.2 [klein] 9B with a modality embedding and a depth grid: Klein's
     # blocks, but trained apart, so not named "Flux" (it would pass as Klein).
     "IrisZ": "Iris-Z (MMDiT)",
+    # The rest of the Forge Neo extensions that append to the model list, by
+    # the class each one registers (forge_*/native/patches.py). Without an
+    # entry here their files were named "Diffusion Model" even inside a Forge
+    # that loads them. Measured on desktop-casa's library: Idol, MiniMax H3 and
+    # P-JiT all fell through.
+    "Idol": "Idol",
+    "MiniMaxH3": "MiniMax H3",
+    "PJiT": "P-JiT 21K",
+    "PAN2": "PAN 2",
+    "LTXAV": "LTX Video",
+    "MingImage": "Ming-Image",
+    "SenseNova": "SenseNova-U1.6",
+}
+
+# The `modelspec.architecture` value written for each detector class, so a file
+# this extension saves says what it is in the field other tools read, not only
+# in our own. Stability's published ids where one exists; for the rest the
+# model's own name, lower-case and hyphenated, which is what the LoRA reader
+# (`lora_arch._METADATA`) matches on.
+MODELSPEC_ARCHITECTURES = {
+    "SD15": "stable-diffusion-v1",
+    "SDXL": "stable-diffusion-xl-v1-base",
+    "SDXLRefiner": "stable-diffusion-xl-v1-refiner",
+    "Mugen": "mugen",
+    "Flux": "flux-1-dev",
+    "FluxSchnell": "flux-1-schnell",
+    "Flux2K4B": "flux-2-klein-4b",
+    "Flux2K9B": "flux-2-klein-9b",
+    "Chroma": "chroma",
+    "Lumina2": "lumina-2",
+    "ZImage": "z-image",
+    "Anima": "anima",
+    "WAN21_T2V": "wan-2.1-t2v",
+    "WAN21_I2V": "wan-2.1-i2v",
+    "QwenImage": "qwen-image",
+    "QwenImage21": "qwen-image-2.1",
+    "MOSSImage": "moss-image",
+    "MossImage": "moss-image",
+    "Krea2": "krea-2",
+    "ErnieImage": "ernie-image",
+    "PiD": "pid",
+    "Flux3": "flux-3-klein",
+    "Iris": "iris-3b",
+    "IrisZ": "iris-z",
+    "Fibo2": "fibo-2",
+    "Idol": "idol",
+    "MiniMaxH3": "minimax-h3",
+    "PJiT": "p-jit-21k",
+    "PAN2": "pan-2",
+    "LTXAV": "ltx-video",
+    "MingImage": "ming-image",
+    "SenseNova": "sensenova-u1.6",
 }
 
 # Labels that name a fine-tune rather than an architecture. The detector cannot
@@ -242,6 +294,47 @@ def guess_architecture(
         detector=name,
         config={k: v for k, v in config.items() if isinstance(v, (int, float, str))},
     )
+
+
+def architecture_metadata(guess: ArchitectureGuess) -> dict[str, str]:
+    """The metadata fields that name an architecture, for a file being written.
+
+    ``architecture`` is the label a person reads; ``modelspec.architecture`` is
+    the same fact in the field other tools look for. Empty when the detector
+    did not name the file: writing a guess from key prefixes into a file's
+    metadata would outlive the guess, and the next reader could not tell it
+    was one.
+    """
+    if not guess.from_detector:
+        return {}
+    fields = {"architecture": guess.label}
+    if spec := MODELSPEC_ARCHITECTURES.get(guess.detector):
+        fields["modelspec.architecture"] = spec
+    return fields
+
+
+def read_header(path: str) -> dict[str, Any]:
+    """The safetensors header of ``path``: its JSON, without reading a tensor."""
+    import json
+    import struct
+
+    with open(path, "rb") as f:
+        length = struct.unpack("<Q", f.read(8))[0]
+        return json.loads(f.read(length))
+
+
+def architecture_metadata_for_file(path: str) -> dict[str, str]:
+    """`architecture_metadata` for a checkpoint on disk; empty on any failure.
+
+    Read from the source file rather than the state dict about to be saved:
+    the source is what the detector was measured against, while a merge's
+    output may already be quantized into shapes it was not.
+    """
+    try:
+        header = read_header(path)
+    except Exception:
+        return {}
+    return architecture_metadata(guess_architecture(header, fallback=""))
 
 
 # A1111 and Forge write these as zero-length marker tensors at the root of the

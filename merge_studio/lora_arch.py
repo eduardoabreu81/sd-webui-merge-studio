@@ -23,7 +23,7 @@ import struct
 from pathlib import Path
 
 # Bump when the rules change, so cached results are recomputed.
-CLASSIFIER_VERSION = 5
+CLASSIFIER_VERSION = 6
 
 MAX_HEADER = 100 * 1024 * 1024
 
@@ -724,6 +724,19 @@ _METADATA = [
     ("modelspec.architecture", r"qwen-image", "qwen"),
     ("modelspec.architecture", r"krea-?2", "krea"),
     ("modelspec.architecture", r"moss-image", "moss"),
+    # The ids `architecture_guess.MODELSPEC_ARCHITECTURES` writes into files
+    # this extension saves, so an extracted or merged LoRA reads back as what
+    # it was made from.
+    ("modelspec.architecture", r"flux-2-klein", "klein"),
+    ("modelspec.architecture", r"flux-3", "flux3"),
+    ("modelspec.architecture", r"anima", "anima"),
+    ("modelspec.architecture", r"z-image", "zit"),
+    ("modelspec.architecture", r"lumina", "lumina"),
+    ("modelspec.architecture", r"wan-", "wan"),
+    ("modelspec.architecture", r"ernie-image", "ernie"),
+    ("modelspec.architecture", r"pid$", "pid"),
+    ("modelspec.architecture", r"fibo-2", "fibo2"),
+    ("modelspec.architecture", r"minimax-h3", "h3"),
     ("ss_base_model_version", r"sdxl", "xl"),
     ("ss_base_model_version", r"sd_v1", "sd"),
     ("ss_base_model_version", r"flux1|flux$|chroma", "flux"),
@@ -742,6 +755,46 @@ _METADATA = [
     ("adapter_config", r'.*"format": *"moss-edit-lora"', "moss"),
     ("format", r"fl-yue2", "yue2"),
 ]
+
+
+# What to write into a LoRA this extension produces, by the label above: the
+# name a person reads and the `modelspec.architecture` the rules above read
+# back. Family-level on purpose -- a Flux LoRA is a Flux.1 LoRA, whichever of
+# dev, schnell or Chroma it was trained on.
+LABEL_ARCHITECTURES = {
+    "sd": ("SD 1.5", "stable-diffusion-v1"),
+    "xl": ("SDXL", "stable-diffusion-xl-v1-base"),
+    "flux": ("Flux.1", "flux-1-dev"),
+    "klein": ("Flux.2 Klein", "flux-2-klein"),
+    "qwen": ("Qwen-Image", "qwen-image"),
+    "qwen21": ("Qwen-Image 2.1", "qwen-image-2.1"),
+    "lumina": ("Lumina 2", "lumina-2"),
+    "zit": ("Z-Image", "z-image"),
+    "wan": ("Wan2.1", "wan-2.1"),
+    "anima": ("Anima", "anima"),
+    "ernie": ("ERNIE-Image", "ernie-image"),
+    "krea": ("Krea 2", "krea-2"),
+    "moss": ("MOSS-Image", "moss-image"),
+    "pid": ("PiD", "pid"),
+    "fibo2": ("FIBO 2", "fibo-2"),
+    "flux3": ("FLUX 3 Klein", "flux-3-klein"),
+    "h3": ("MiniMax H3", "minimax-h3"),
+}
+
+
+def architecture_metadata(labels) -> dict[str, str]:
+    """Metadata naming the architecture of a LoRA with these labels.
+
+    Empty unless there is exactly one label with a known name: a file whose
+    header fits two families is left to say nothing rather than pick one.
+    """
+    labels = set(labels or ())
+    if len(labels) != 1:
+        return {}
+    named = LABEL_ARCHITECTURES.get(next(iter(labels)))
+    if named is None:
+        return {}
+    return {"architecture": named[0], "modelspec.architecture": named[1]}
 
 
 def _from_metadata(metadata: dict):

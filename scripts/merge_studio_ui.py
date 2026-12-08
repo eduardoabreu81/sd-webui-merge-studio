@@ -50,10 +50,11 @@ from merge_studio.quant_utils import OUTPUT_FORMAT_CHOICES, debug_print  # noqa:
 
 #: Whether the LoRA extraction tab is offered.
 #:
-#: The feature is finished and runs, but the cost is out of proportion to
-#: what it returns -- see the handoff's section on it for the measurements.
-#: Hidden rather than removed so that turning it back on is one line.
-SHOW_EXTRACT_TAB = False
+#: Hidden from 2026-09-19 to 2026-12-08 because nine minutes on an AMD GPU for
+#: the smallest Anima looked out of proportion to the result. Back on at
+#: Eduardo's request, to extract a finetune's difference from its base
+#: (Juggernaut MOSS minus MOSS Base) on the NVIDIA machine.
+SHOW_EXTRACT_TAB = True
 
 NONE_LABEL = "(none)"
 ORIGINAL_VAE_LABEL = "Original / Merge from Models"
@@ -2403,15 +2404,9 @@ def create_merge_studio_tab():
                     show_progress=False,
                 )
 
-            # Off by default, Eduardo's call on 2026-09-19: the cost is real
-            # and the fidelity at a tolerable cost is not. Nine minutes on a
-            # GPU for the *smallest* Anima at rank 64, which still leaves 41%
-            # of the delta behind; a faithful extraction wants rank 512 and
-            # several times the wait, and SDXL and Flux are multiples again.
-            #
-            # The module, its tests and this panel all stay -- it works, and
-            # two bugs found by finally running it are fixed. Flip
-            # SHOW_EXTRACT_TAB to bring it back.
+            # Was off from 2026-09-19 (nine minutes on an AMD GPU for the
+            # smallest Anima at rank 64, 41% of the delta left behind); on
+            # again since 2026-12-08. SHOW_EXTRACT_TAB still switches it.
             with gr.Tab("Extract LoRA", visible=SHOW_EXTRACT_TAB):
                 gr.Markdown(
                     "Turn the difference between two checkpoints into a LoRA. Pick the model a tune **started from** "

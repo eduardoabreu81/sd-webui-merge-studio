@@ -21,6 +21,7 @@ from backend.loader import forge_loader
 from backend.state_dict import state_dict_prefix_replace
 from modules import shared
 
+from .architecture_guess import architecture_metadata_for_file
 from .aux_inspector import embedded_activation_text, magnitude_markers
 from .checkpoint_inspector import load_custom_vae_state_dict, read_safetensors_header
 from .forge_capabilities import vae_key_prefix_for_saving
@@ -468,7 +469,14 @@ def bake_lora_into_checkpoint(
         elif strip_vae:
             recipe_dict["baked_vae"] = "none (stripped)"
 
-        metadata = _sanitize_metadata({"sd_checkpoint_doctor_recipe": recipe_dict, "sd_merge_recipe": recipe_dict})
+        metadata = _sanitize_metadata(
+            {
+                "sd_checkpoint_doctor_recipe": recipe_dict,
+                "sd_merge_recipe": recipe_dict,
+                # What the base checkpoint is, so the baked file says so too.
+                **architecture_metadata_for_file(checkpoint_path),
+            }
+        )
 
         if progress_cb:
             progress_cb("Saving file...")

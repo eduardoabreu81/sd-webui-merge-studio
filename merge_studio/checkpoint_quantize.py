@@ -17,6 +17,7 @@ from backend import memory_management, utils
 from backend.loader import forge_loader
 from modules import shared
 
+from .architecture_guess import architecture_metadata_for_file
 from .merge_precision import float32_source_storage
 from .quant_utils import PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, detect_incompatible_engine, save_checkpoint_file, to_cpu_contiguous_state_dict
 from .source_precision import round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
@@ -128,7 +129,9 @@ def quantize_checkpoint(checkpoint_path: str, output_path: str, output_format: s
                     "base_model": os.path.basename(checkpoint_path),
                     "save_mode": save_mode,
                     "output_format": output_format,
-                }
+                },
+                # What the source is, so the quantized file says so too.
+                **architecture_metadata_for_file(checkpoint_path),
             }
         )
 

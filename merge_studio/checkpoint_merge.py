@@ -37,6 +37,7 @@ from .lora_bake import (
     _pick_device,
 )
 from .checkpoint_inspector import load_custom_vae_state_dict
+from .architecture_guess import architecture_metadata_for_file
 from .recipe_check import cached_sha256
 from .component_bundle import (
     ComponentSelection,
@@ -1207,6 +1208,12 @@ def merge_checkpoints(
                 quantize_text_stage=quantize_text_stage,
             )
         )
+
+        if save_metadata:
+            # Named after Model A, which the merge already required the others
+            # to share a family with. Without it, a merged MOSS or Krea file
+            # said nothing about what it was outside this extension's inspector.
+            metadata.update(architecture_metadata_for_file(primary_info.filename))
 
         if progress_cb:
             progress_cb("Saving file...")

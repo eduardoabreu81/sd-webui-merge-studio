@@ -17,10 +17,12 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from .architecture_guess import architecture_metadata, guess_architecture
 from .aux_inspector import detect_unsupported_storage
 from .checkpoint_inspector import (
     ARCH_UNKNOWN,
     _esc,
+    get_model_family,
     infer_architecture_id,
     read_safetensors_header,
 )
@@ -233,6 +235,14 @@ class ExtractionPlan:
     tuned_path: str = ""
     architecture_original: str = ARCH_UNKNOWN
     architecture_tuned: str = ARCH_UNKNOWN
+    # What Forge's own detector calls each side ("MOSS-Image (DiT)", ...), or ""
+    # when it is not available or did not recognise the file. The ids above
+    # only name the families whose component slots are known, so for every DiT
+    # they say "unknown"; these are what a person is shown and what the output
+    # file records.
+    label_original: str = ""
+    label_tuned: str = ""
+    architecture_fields: dict[str, str] = field(default_factory=dict)
     prefix_original: str = ""
     prefix_tuned: str = ""
     rank: int = 0
@@ -254,6 +264,12 @@ class ExtractionPlan:
     @property
     def ok(self) -> bool:
         return not self.refusals
+
+    def architecture_label(self, side: str = "tuned") -> str:
+        """The name to show for one side: the detector's, else the id."""
+        if side == "original":
+            return self.label_original or self.architecture_original
+        return self.label_tuned or self.architecture_tuned
 
     @property
     def linear_count(self) -> int:
@@ -396,6 +412,21 @@ def plan_extraction(
             f"Different architectures: {plan.architecture_original} and {plan.architecture_tuned}."
         )
 
+    guess_original = guess_architecture(headers["Original"], fallback="")
+    guess_tuned = guess_architecture(headers["Tuned"], fallback="")
+    plan.label_original = guess_original.label
+    plan.label_tuned = guess_tuned.label
+    plan.architecture_fields = architecture_metadata(guess_tuned)
+    # By family, not by detector class: FLUX.1 dev and schnell are two classes
+    # of one block layout, and a delta between them is a fair thing to take.
+    # Skipped when the ids above already refused, so the reason is said once.
+    if len(named) <= 1 and guess_original.from_detector and guess_tuned.from_detector:
+        families = {get_model_family(plan.label_original), get_model_family(plan.label_tuned)}
+        if len(families) > 1:
+            plan.refusals.append(
+                f"Different architectures: {plan.label_original} and {plan.label_tuned}."
+            )
+
     original_entries, tuned_entries = entries["Original"], entries["Tuned"]
     plan.total_original = len(original_entries)
     plan.total_tuned = len(tuned_entries)
@@ -507,10 +538,13 @@ def extraction_metadata(
         "conv_rank": str(plan.conv_rank),
         "base_model": os.path.basename(plan.original_path),
         "target_model": os.path.basename(plan.tuned_path),
-        "architecture": plan.architecture_tuned,
+        "architecture": plan.architecture_label("tuned"),
         "modules": str(len(plan.modules)),
         "min_diff": str(min_diff),
     }
+    # The detector's name and the matching `modelspec.architecture`, when it
+    # recognised the tuned model; the id stays the fallback for when it did not.
+    metadata.update(plan.architecture_fields)
     if clamp_quantile:
         metadata["clamp_quantile"] = str(clamp_quantile)
     return {k: str(v) for k, v in metadata.items()}
@@ -732,8 +766,8 @@ def format_extraction_preview_html(plan: ExtractionPlan) -> str:
             f"<ul style='margin: 4px 0 0 0; padding-left: 18px; color: #fca5a5;'>{reasons}</ul>",
         )
 
-    arch_original = _esc(plan.architecture_original)
-    arch_tuned = _esc(plan.architecture_tuned)
+    arch_original = _esc(plan.architecture_label("original"))
+    arch_tuned = _esc(plan.architecture_label("tuned"))
     architecture = arch_original if arch_original == arch_tuned else f"{arch_original} &rarr; {arch_tuned}"
 
     head = (

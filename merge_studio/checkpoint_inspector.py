@@ -328,6 +328,13 @@ def get_model_family(arch: str) -> str:
         ("iris-z", "irisz"),
         ("iris 3b", "iris"),
         ("fibo 2", "fibo2"),
+        ("idol", "idol"),
+        ("minimax h3", "h3"),
+        ("p-jit", "pjit"),
+        ("pan 2", "pan2"),
+        ("ltx video", "ltx"),
+        ("ming-image", "ming"),
+        ("sensenova", "sensenova"),
     ):
         if fragment in arch_lower:
             return family

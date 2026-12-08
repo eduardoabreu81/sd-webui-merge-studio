@@ -327,22 +327,21 @@ class LoraMergeTabTests(unittest.TestCase):
         self.assertTrue(hasattr(lora_merge, "merge_loras"))
 
 
-class ExtractTabIsOffByDefaultTests(unittest.TestCase):
-    """Hidden, not removed.
+class ExtractTabSwitchTests(unittest.TestCase):
+    """The tab sits behind one named switch, on since 2026-12-08.
 
-    Nine minutes on a GPU for the smallest Anima at rank 64, which still
-    leaves 41% of the delta behind. The module and its tests stay, because it
-    works and because turning it back on should be one line rather than a
-    revert.
+    It was hidden for a while (nine minutes on an AMD GPU for the smallest
+    Anima at rank 64) and is offered again; the switch stays so that turning
+    it off again is one line rather than a revert.
     """
 
     def test_the_tab_is_gated_on_a_named_switch(self):
         source = ui_source()
         self.assertIn('gr.Tab("Extract LoRA", visible=SHOW_EXTRACT_TAB)', source)
 
-    def test_the_switch_is_off(self):
+    def test_the_switch_is_on(self):
         source = ui_source()
-        self.assertIn("SHOW_EXTRACT_TAB = False", source)
+        self.assertIn("SHOW_EXTRACT_TAB = True", source)
 
     def test_the_module_is_still_there(self):
         # Hiding the tab must not quietly take the code with it.

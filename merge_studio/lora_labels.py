@@ -60,6 +60,7 @@ CHECKPOINT_TO_LORA_LABEL = {
     "PiD": "pid",
     "Flux3": "flux3",
     "Fibo2": "fibo2",
+    "MiniMaxH3": "h3",
 }
 
 

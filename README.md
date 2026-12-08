@@ -124,9 +124,11 @@ https://github.com/eduardoabreu81/sd-webui-merge-studio
 | **AIO checkpoints** | Build a self-contained checkpoint that loads with no Additional Modules, and have it verified by reopening. | [AIO Checkpoints](../../wiki/AIO-Checkpoints) |
 | **LoRA & VAE baking** | Bake up to 10 LoRAs and a custom VAE into a checkpoint, each at its own strength. | [LoRA Tools](../../wiki/LoRA-Tools) |
 | **LoRA merge** | Combine up to six LoRAs into one adapter, exactly, on a tab of its own. | [LoRA Tools](../../wiki/LoRA-Tools) |
+| **LoRA extraction** | Turn what a finetune changed into a LoRA: pick the model it started from and the finetune, and choose a rank. Both must be unquantized (BF16, FP16 or FP32). | [LoRA Tools](../../wiki/LoRA-Tools) |
 | **Anima merges** | Merge across Anima generations with automatic block mapping, and weight chosen layers differently from the rest. | [Anima Merges](../../wiki/Anima-Merges) |
 | **Recipes** | Save the whole setup as JSON and load it back, including an AIO's components and a DARE seed. Loading checks every model and LoRA: files you moved or renamed are found again, and any that are missing or were replaced by a new version under the same name are listed before you merge. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
 | **Inspector** | Read architecture, components, lineage, baked LoRAs and raw metadata — including merges made in other tools. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
+| **Named outputs** | Every file Merge Studio saves — merges, bakes, conversions, merged and extracted LoRAs — records its architecture (MOSS-Image, Krea 2, Qwen-Image 2.1, Anima and the rest) in its metadata, readable by other tools too. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
 | **Quant Format Doctor** | Diagnose and repair missing quantization metadata before it becomes a loading error. | [Quantization and Formats](../../wiki/Quantization-and-Formats) |
 
 ---
