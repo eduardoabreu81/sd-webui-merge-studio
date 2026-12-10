@@ -200,6 +200,42 @@ A build made from the master comes out the same size as one made from a BF16 che
 2. Select the model and click **Diagnose**.
 3. If a known issue is found, choose whether to repair in place or create a copy.
 
+### Control it from a script or an AI assistant (API)
+
+Everything above can also be started over HTTP, so a script or an assistant can run merges for you. The API is on when Forge Neo is started with `--api`, and it uses the same `--api-auth` login as Forge's own API.
+
+Start a merge:
+
+```bash
+curl -X POST http://127.0.0.1:7860/merge-studio/v1/merge \
+  -H "Content-Type: application/json" \
+  -d '{"primary": "modelA.safetensors", "secondary": "modelB.safetensors",
+       "mode": "weighted_sum", "multiplier": 0.3, "output_name": "my-mix"}'
+```
+
+The answer comes back at once with a job id, such as `ms-1`. The merge then runs in the background. Follow it with `GET /merge-studio/v1/jobs/ms-1`, which shows the progress and, at the end, where the file was saved. Stop it with `POST /merge-studio/v1/jobs/ms-1/cancel`.
+
+| Action | Route |
+|---|---|
+| Merge checkpoints (a saved recipe works too: `"recipe": "name"`) | `POST /merge` |
+| Bake LoRAs into a checkpoint | `POST /bake` |
+| Convert or quantize | `POST /quantize` |
+| Extract a LoRA from two checkpoints | `POST /extract-lora` |
+| Merge LoRAs into one | `POST /lora-merge` |
+| Repair quantization metadata | `GET /diagnose`, `POST /repair` |
+| Inspect a model | `GET /inspect?name=...` |
+| List models, LoRAs, VAEs and recipes | `GET /models`, `GET /recipes` |
+| Text encoder and VAE choices for an AIO | `GET /components?primary=...` |
+| Merge modes, formats and every field each action accepts | `GET /info` |
+
+All routes start with `/merge-studio/v1`. A few things to know:
+
+- Jobs run one at a time, and never at the same time as an image generation.
+- Options take the short names listed by `/info` (`bf16`, `unet_only`) or the labels shown on the page.
+- An existing file is never replaced unless you send `"overwrite": true`.
+- `/extract-lora` and `/lora-merge` accept `"dry_run": true` to see the plan without writing anything.
+- A repair cannot be stopped once it starts. Every other job can be stopped until it starts writing the file.
+
 ---
 
 ## ✅ Compatibility

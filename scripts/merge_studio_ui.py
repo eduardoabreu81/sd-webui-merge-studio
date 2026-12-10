@@ -2763,3 +2763,21 @@ def create_merge_studio_tab():
 
 
 script_callbacks.on_ui_tabs(create_merge_studio_tab)
+
+
+def _mount_api(_demo, app):
+    """The HTTP API, under /merge-studio/v1 -- only when Forge runs with --api.
+    It is handed this module so it uses the tab's own tables and resolvers.
+    Forge loads scripts without putting them in sys.modules, so the module is
+    passed as its namespace."""
+    try:
+        import types
+
+        from merge_studio import forge_api
+
+        forge_api.register(app, types.SimpleNamespace(**globals()))
+    except Exception:
+        print(f"[Merge Studio] API not mounted:\n{traceback.format_exc()}")
+
+
+script_callbacks.on_app_started(_mount_api)
