@@ -8,7 +8,7 @@
 
 [![Forge Neo](https://img.shields.io/badge/Forge-Neo-blue)](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)
 [![Gradio](https://img.shields.io/badge/Gradio-4.x-orange)](https://gradio.app/)
-[![Version](https://img.shields.io/badge/Version-0.7.0-brightgreen)](https://github.com/eduardoabreu81/sd-webui-merge-studio/releases)
+[![Version](https://img.shields.io/badge/Version-0.8.0-brightgreen)](https://github.com/eduardoabreu81/sd-webui-merge-studio/releases)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Wiki](https://img.shields.io/badge/📖-Wiki-blueviolet)](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki)
 
@@ -35,16 +35,25 @@ Unlike traditional checkpoint mergers, Merge Studio can work with the quantized 
 
 ## 🆕 What's New
 
-### v0.7.0 - Recipes Checked by Hash
+### v0.8.0 - HTTP API and Named Outputs
 
-- **Recipes remember each file by its hash** - the SHA-256 and size of every model, LoRA and Bake VAE are saved, so a file you moved or renamed is found and selected when the recipe loads
-- **Changed or missing files stay on screen** - they are listed in a review table, and Merge waits until you tick **Merge anyway**. Older recipes still load by name
-- **Baked LoRAs record their SHA-256** in the checkpoint's `baked_loras` metadata
-- **Cancel shows only while a merge is running**, instead of staying on screen after every merge
+- **Control Merge Studio over HTTP** - with Forge started with `--api`, merges, bakes, conversions, LoRA extraction, LoRA merges and repairs can be started from a script or an AI assistant. Each one runs as a background job you can follow and stop, one at a time and never during an image generation. Saved recipes can be run as they are. See the [HTTP API](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki/HTTP-API) wiki page
+- **Every saved file names its architecture** - merges, bakes, conversions, merged and extracted LoRAs record MOSS-Image, Krea 2, Qwen-Image 2.1, Anima and the rest in their metadata, in a form other tools read too
+- **Extract LoRA is back** - turn what a finetune changed into a LoRA. The preview names both models' architecture and refuses two different ones, and the Inspector shows which two checkpoints an extracted LoRA came from
+- **Progress for every long action** - Extract LoRA and LoRA Merge now show a progress bar on the page, and the console shows one progress line that redraws in place instead of a line per layer
+- **Extract LoRA and LoRA Merge show their result properly** - it appeared as raw HTML split into single characters
 
 ---
 
 ## 📖 Changelog
+
+### v0.8.0 - HTTP API and Named Outputs
+
+- **Control Merge Studio over HTTP** - with Forge started with `--api`, merges, bakes, conversions, LoRA extraction, LoRA merges and repairs can be started from a script or an AI assistant. Each one runs as a background job you can follow and stop, one at a time and never during an image generation. Saved recipes can be run as they are. See the [HTTP API](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki/HTTP-API) wiki page
+- **Every saved file names its architecture** - merges, bakes, conversions, merged and extracted LoRAs record MOSS-Image, Krea 2, Qwen-Image 2.1, Anima and the rest in their metadata, in a form other tools read too
+- **Extract LoRA is back** - turn what a finetune changed into a LoRA. The preview names both models' architecture and refuses two different ones, and the Inspector shows which two checkpoints an extracted LoRA came from
+- **Progress for every long action** - Extract LoRA and LoRA Merge now show a progress bar on the page, and the console shows one progress line that redraws in place instead of a line per layer
+- **Extract LoRA and LoRA Merge show their result properly** - it appeared as raw HTML split into single characters
 
 ### v0.7.0 - Recipes Checked by Hash
 
