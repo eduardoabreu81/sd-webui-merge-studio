@@ -742,7 +742,7 @@ class _Routes:
             anima_extend_ratio=as_float(params.get("anima_extend_ratio"), "anima_extend_ratio"),
             anima_extend_rule=pick_choice(params.get("anima_extend_rule"), choices["anima_extend_rule"], "anima_extend_rule", anima_remap.EXTEND_RULE_BLEND),
             component_selections=components,
-            beta=as_float(params.get("beta"), "beta"),
+            beta=as_float(params.get("beta"), "beta", 0.5),
             block_weights=str(params.get("block_weights") or ""),
             seed=as_int(params.get("seed"), "seed"),
             merge_precision=pick_choice(params.get("merge_precision"), choices["merge_precision"], "merge_precision", "native"),
@@ -963,8 +963,9 @@ class _Routes:
         original, tuned = body.get("original"), body.get("tuned")
         self._checkpoint(original, "original")
         self._checkpoint(tuned, "tuned")
-        rank = as_int(body.get("rank"), "rank", 32)
-        conv_rank = as_int(body.get("conv_rank"), "conv_rank", 0)
+        # The page's own defaults, so a request without them extracts the same LoRA.
+        rank = as_int(body.get("rank"), "rank", 64)
+        conv_rank = as_int(body.get("conv_rank"), "conv_rank", 16)
         dtype = pick_choice(body.get("dtype"), choices["lora_dtype"], "dtype", "BF16")
         device = pick_choice(_gpu_alias(body.get("device")), choices["lora_device"], "device", "auto")
         min_diff = as_float(body.get("min_diff"), "min_diff", lora_extract.DEFAULT_MIN_DIFF)

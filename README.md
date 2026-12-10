@@ -130,6 +130,7 @@ https://github.com/eduardoabreu81/sd-webui-merge-studio
 | **Inspector** | Read architecture, components, lineage, baked LoRAs and raw metadata — including merges made in other tools. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
 | **Named outputs** | Every file Merge Studio saves — merges, bakes, conversions, merged and extracted LoRAs — records its architecture (MOSS-Image, Krea 2, Qwen-Image 2.1, Anima and the rest) in its metadata, readable by other tools too. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
 | **Quant Format Doctor** | Diagnose and repair missing quantization metadata before it becomes a loading error. | [Quantization and Formats](../../wiki/Quantization-and-Formats) |
+| **HTTP API** | Start merges, bakes, conversions and LoRA jobs from a script or an AI assistant, follow their progress and stop them. | [HTTP API](../../wiki/HTTP-API) |
 
 ---
 
@@ -235,6 +236,8 @@ All routes start with `/merge-studio/v1`. A few things to know:
 - An existing file is never replaced unless you send `"overwrite": true`.
 - `/extract-lora` and `/lora-merge` accept `"dry_run": true` to see the plan without writing anything.
 - A repair cannot be stopped once it starts. Every other job can be stopped until it starts writing the file.
+
+Every field of every action, with more examples, is in the [HTTP API](../../wiki/HTTP-API) wiki page.
 
 ---
 
