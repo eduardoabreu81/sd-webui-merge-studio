@@ -37,6 +37,11 @@ class SupportState(str, Enum):
     EXPERIMENTAL = "experimental"
     UNKNOWN = "unknown"
 
+    def __str__(self) -> str:
+        # The recipe, the API and the page all read this as text, and a plain
+        # (str, Enum) prints "SupportState.SUPPORTED".
+        return self.value
+
 
 class StorageKind(str, Enum):
     PLAIN = "plain"

@@ -6,10 +6,12 @@ future config with the same functional contract must keep working.
 """
 
 import unittest
+from pathlib import Path
 
 from merge_studio.forge_capabilities import (
     ForgeCapabilityError,
     capability_profile_from_engine,
+    encoder_state_dict_for_saving,
     is_anima_profile,
 )
 
@@ -391,6 +393,67 @@ class ModuleHygieneTests(unittest.TestCase):
         profile = capability_profile_from_engine(flux_like("W"))
         with self.assertRaises(Exception):
             profile.family_hint = "tampered"
+
+
+class LoadedConfigTests(unittest.TestCase):
+    def test_the_family_survives_forge_dropping_image_model(self):
+        """`huggingface_guess.guess` pops it from the instance, so reading only
+        the instance made every loaded model an unknown family."""
+        engine = anima_like("X")
+        engine.model_config.unet_config = {"num_blocks": 28}
+        self.assertEqual("anima", capability_profile_from_engine(engine).family_hint)
+
+
+class EncoderStateDictForSavingTests(unittest.TestCase):
+    """An encoder saved under a name Forge does not read is lost in silence."""
+
+    ANIMA = {"qwen3_06b.transformer": "text_encoder"}
+
+    def save(self, keys, clip_target, **kw):
+        config = make_config("X", clip_target=clip_target, **kw)
+        return encoder_state_dict_for_saving({k: k for k in keys}, config)
+
+    def test_a_missing_transformer_level_is_put_back(self):
+        out = self.save(["qwen3_06b.model.norm.weight"], self.ANIMA)
+        self.assertEqual(
+            {"qwen3_06b.transformer.model.norm.weight": "qwen3_06b.model.norm.weight"}, out
+        )
+
+    def test_the_llm_adapter_keeps_its_name(self):
+        out = self.save(["qwen3_06b.model.norm.weight", "qwen3_06b.llm_adapter.proj.weight"], self.ANIMA)
+        self.assertIn("qwen3_06b.llm_adapter.proj.weight", out)
+
+    def test_names_that_already_match_are_left_alone(self):
+        for clip_target, key in (
+            (self.ANIMA, "qwen3_06b.transformer.model.norm.weight"),
+            ({"clip_l": "text_encoder"}, "clip_l.transformer.text_model.final_layer_norm.weight"),
+            ({"gemma2_2b": "text_encoder"}, "gemma2_2b.model.norm.weight"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual({key: key}, self.save([key], clip_target))
+
+    def test_the_second_copy_of_the_clip_token_table_is_dropped(self):
+        base = "clip_l.transformer.text_model.embeddings.token_embedding."
+        out = self.save([f"{base}weight", f"{base}wrapped.weight"], {"clip_l": "text_encoder"})
+        self.assertEqual([f"{base}weight"], list(out))
+
+    def test_a_lone_wrapped_table_is_not_thrown_away(self):
+        key = "clip_l.transformer.text_model.embeddings.token_embedding.wrapped.weight"
+        self.assertEqual([key], list(self.save([key], {"clip_l": "text_encoder"})))
+
+    def test_a_config_without_clip_target_changes_nothing(self):
+        config = make_config("X")
+        self.assertEqual({"a.b": 1}, encoder_state_dict_for_saving({"a.b": 1}, config))
+
+    def test_every_full_save_goes_through_it(self):
+        root = Path(__file__).resolve().parent.parent / "merge_studio"
+        for name in ("checkpoint_merge.py", "lora_bake.py", "checkpoint_quantize.py"):
+            with self.subTest(file=name):
+                text = (root / name).read_text(encoding="utf-8")
+                self.assertLess(
+                    text.index("= encoder_state_dict_for_saving("),
+                    text.index("process_clip_state_dict_for_saving(clip_sd)"),
+                )
 
 
 if __name__ == "__main__":

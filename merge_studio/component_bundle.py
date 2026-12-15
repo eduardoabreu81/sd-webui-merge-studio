@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .checkpoint_inspector import read_safetensors_header
 from .component_registry import SupportState, apply_policy, get_slot_policy
@@ -335,18 +335,36 @@ class MergeComposition:
     """
 
     modular: bool
-    #: What engine A loads with. Empty on the traditional path, where the
+    #: What every engine loads with. Empty on the traditional path, where the
     #: global module list is still consulted.
     primary_files: tuple[str, ...] = ()
     use_global_modules: bool = True
-    #: B and C only ever contribute their diffusion model, so on the modular
-    #: path they load bare -- inheriting globals there would pull components
-    #: into memory that nothing reads.
+    #: B and C only ever contribute their diffusion model, but Forge refuses to
+    #: open a checkpoint without a VAE, and modern ones ship without one. So on
+    #: the modular path they open with Model A's files, never the global list.
     secondary_uses_global_modules: bool = True
     merge_text_encoder: bool = False
     merge_vae: bool = False
     allow_bake_vae: bool = True
     plan: ComponentPlan | None = None
+
+
+def needs_component_plan(save_mode: str, component_selections=None) -> bool:
+    """Whether this merge takes the AIO path, asked before anything is loaded.
+
+    The plan itself needs Model A's engine, so it cannot exist yet here. What
+    can be settled for free is the contradiction: components chosen for a save
+    that would discard them.
+    """
+    if not component_selections:
+        return False
+    if save_mode != "full":
+        raise ComponentValidationError(
+            "Component selections only apply when saving a full AIO checkpoint. "
+            f"This merge is set to {save_mode!r}, which writes the diffusion "
+            "model alone -- the selected components would be silently discarded."
+        )
+    return True
 
 
 def plan_merge_composition(
@@ -361,14 +379,7 @@ def plan_merge_composition(
     """
     selections = tuple(component_selections or ())
 
-    if selections and save_mode != "full":
-        raise ComponentValidationError(
-            "Component selections only apply when saving a full AIO checkpoint. "
-            f"This merge is set to {save_mode!r}, which writes the diffusion "
-            "model alone -- the selected components would be silently discarded."
-        )
-
-    if not selections:
+    if not needs_component_plan(save_mode, selections):
         return MergeComposition(
             modular=False,
             merge_text_encoder=save_mode == "full",
@@ -398,6 +409,61 @@ def plan_merge_composition(
         # set the same thing.
         allow_bake_vae=False,
         plan=plan,
+    )
+
+
+def missing_kept_components_message(checkpoint_info, selections, label: str) -> str:
+    """Why B or C cannot be opened for this composition, or "" when it can.
+
+    A component picked from a file is handed to every model. One kept from
+    Model A exists only inside Model A, so B and C have to bring their own.
+    Read from the header, before any model is loaded.
+    """
+    if not checkpoint_info or "error" in checkpoint_info:
+        return ""
+    embedded = _readable_embedded(checkpoint_info)
+    absent = [
+        _label(selection.slot_id)
+        for selection in selections or ()
+        if selection.source == "embedded"
+        and (embedded.get(selection.slot_id) or {"readable": False}).get("readable") is False
+    ]
+    if not absent:
+        return ""
+    names = " and ".join(absent)
+    return (
+        f"{label} has no {names} of its own, and Forge cannot open it without one. "
+        f"Select a file for {names} instead of keeping Model A's: the same file is "
+        "then used to open every model."
+    )
+
+
+def resolve_component_formats(
+    plan: ComponentPlan | None, clip_format: str, vae_format: str
+) -> tuple[ComponentPlan | None, str, str]:
+    """Settle the two places a component's format can be set.
+
+    Each component row has a format, and so does the tab, for every full save.
+    A row set to anything but "same" wins; a row left at "same" follows the
+    tab. Returns the plan with each component's final format and the formats
+    to convert the text encoder and the VAE to, which are then the same thing
+    said twice: the conversion, the recipe and the validation all agree.
+
+    No architecture with rows has more than one text encoder to pick.
+    """
+    formats = {"text_encoder": clip_format, "vae": vae_format}
+    if plan is None:
+        return plan, clip_format, vae_format
+    components = []
+    for component in plan.components:
+        kind = "vae" if component.slot_id == "vae" else "text_encoder"
+        if component.output_format != "same":
+            formats[kind] = component.output_format
+        components.append(replace(component, output_format=formats[kind]))
+    return (
+        replace(plan, components=tuple(components)),
+        formats["text_encoder"],
+        formats["vae"],
     )
 
 
@@ -499,6 +565,22 @@ def _component_keys(header, plan, component) -> list[str]:
         for key in header
         if key != "__metadata__" and key.startswith(tuple(candidates))
     ]
+
+
+def component_output_keys(state_dict, plan: ComponentPlan | None) -> set[str]:
+    """Every saved key that belongs to a selected component.
+
+    These take their precision from the component's own file, so the pass that
+    restores Model A's dtypes has to leave them out: A may embed another VAE
+    under the very same names.
+    """
+    if plan is None:
+        return set()
+    return {
+        key
+        for component in plan.components
+        for key in _component_keys(state_dict, plan, component)
+    }
 
 
 def validate_aio_output(
@@ -701,7 +783,15 @@ def validate_loaded_components(engine, plan: ComponentPlan) -> ComponentPlan:
 
     # Only components whose slot survived the reload stay in the plan. A slot
     # that vanished took the user's file with it, which Forge did not announce.
-    kept = tuple(c for c in plan.components if c.slot_id in declared)
+    #
+    # The namespaces come from the engine too: the provisional plan was built
+    # from a header and has none, and without them no precision is applied.
+    prefixes = {s.forge_target: s.internal_prefixes for s in policy.slots}
+    kept = tuple(
+        replace(c, internal_prefixes=prefixes[c.slot_id])
+        for c in plan.components
+        if c.slot_id in declared
+    )
     order = {slot: i for i, slot in enumerate(declared)}
     kept = tuple(sorted(kept, key=lambda c: order[c.slot_id]))
     filled = {c.slot_id for c in kept}

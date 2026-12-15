@@ -631,6 +631,26 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual((), result.missing_slots)
         self.assertEqual(("qwen3_06b", "vae"), tuple(c.slot_id for c in result.components))
 
+    def test_a_plan_built_from_a_header_takes_its_namespaces_from_the_engine(self):
+        """Without them no component precision is applied and the validation
+        looks for the component in the wrong place."""
+        built = build_component_plan(
+            "anima",
+            "A.safetensors",
+            {},
+            [
+                ComponentSelection("qwen3_06b", "file", "qwen.safetensors"),
+                ComponentSelection("vae", "file", "vae.safetensors"),
+            ],
+            inspect_fn=inspector(ANIMA_FILES),
+        )
+        self.assertEqual([(), ()], [c.internal_prefixes for c in built.components])
+        result = validate_loaded_components(loaded_engine(ANIMA), built)
+        self.assertEqual(
+            [("qwen3_06b.transformer.",), ("vae.",)],
+            [c.internal_prefixes for c in result.components],
+        )
+
     def test_the_fingerprint_is_refreshed_from_the_loaded_engine(self):
         eng = loaded_engine(ANIMA)
         result = validate_loaded_components(eng, self.built)

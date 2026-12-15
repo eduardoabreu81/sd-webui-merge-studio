@@ -1254,7 +1254,7 @@ def _parse_component_args(component_args) -> list[dict]:
         rows.append({
             "slot_id": slot_id,
             "value": resolved,
-            "format": FORMAT_LABEL_TO_KEY.get(fmt_label, "same"),
+            "format": component_ui.component_format_key(fmt_label),
         })
     return component_ui.parse_component_rows(rows)
 

@@ -16,6 +16,7 @@ which re-quantizes automatically for layers that were quantized.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import gc
 import json
 import os
@@ -44,13 +45,17 @@ from .component_bundle import (
     ComponentValidationError,
     OutputValidation,
     build_component_plan,
+    component_output_keys,
     component_provenance,
+    missing_kept_components_message,
+    needs_component_plan,
+    resolve_component_formats,
     validate_aio_output,
     plan_merge_composition,
     preflight_component_plan,
     validate_loaded_components,
 )
-from .forge_capabilities import vae_key_prefix_for_saving
+from .forge_capabilities import encoder_state_dict_for_saving, vae_key_prefix_for_saving
 from . import anima_remap
 from . import block_layout
 from . import elemental_weights
@@ -59,7 +64,7 @@ from .loose_parameters import merge_loose_parameters
 from .merge_precision import bake_patches, float32_source_storage, forced_lora_compute_dtype, fp32_notes, live_state_dict, upcast_to_float32
 from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, set_module_weight, to_cpu_contiguous_state_dict, weight_as_float
 from .precision_stats import dominant_float_dtype, match_dtype
-from .source_precision import apply_component_precision, round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
+from .source_precision import PLAIN_COMPONENT_FORMATS, apply_component_precision, round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
 from .merge_modes import (
     INTERP_MULTI_SUM,
     INTERP_NO_INTERPOLATION,
@@ -288,16 +293,15 @@ def _compose_modular_primary(primary_info, selections, save_mode, progress_cb):
     if "error" in info:
         raise MergeError(f"Could not inspect Primary Model (A): {info['error']}")
 
-    provisional = build_component_plan(
-        info.get("architecture_id") or "unknown",
-        primary_info.filename,
-        info,
-        selections,
-    )
-
-    if progress_cb:
-        progress_cb("Loading Primary Model (A) with selected components...")
     try:
+        provisional = build_component_plan(
+            info.get("architecture_id") or "unknown",
+            primary_info.filename,
+            info,
+            selections,
+        )
+        if progress_cb:
+            progress_cb("Loading Primary Model (A) with selected components...")
         engine_a = preflight_component_plan(primary_info.filename, provisional)
     except ComponentValidationError as e:
         raise MergeError(str(e)) from e
@@ -320,11 +324,16 @@ def _compose_modular_primary(primary_info, selections, save_mode, progress_cb):
 def _apply_plan_precision(state_dict, plan, kind: str, progress_cb=None) -> int:
     """Set each selected component's precision, scoped to its own namespace.
 
-    Runs on the internal state dict, before the architecture stamps its save
-    prefix on it. Two encoders in one bucket have keys that reduce to the same
-    suffix, so the slot namespace is what keeps them apart -- and what keeps
-    the Anima LLM Adapter out of reach, since Forge parked it in the encoder's
-    bucket but it belongs to the diffusion model.
+    The encoder is done on the internal state dict, before the architecture
+    stamps its save prefix on it, because that is where its slot namespace
+    exists. Two encoders in one bucket have keys that reduce to the same
+    suffix, so the namespace is what keeps them apart -- and what keeps the
+    Anima LLM Adapter out of reach, since Forge parked it in the encoder's
+    bucket but it belongs to the diffusion model. A VAE is the other way
+    round: its namespace is the save prefix itself, so it is done after.
+
+    A quantized format only converts some layers; the rest go back to what the
+    component's own file recorded.
     """
     if plan is None:
         return 0
@@ -336,9 +345,22 @@ def _apply_plan_precision(state_dict, plan, kind: str, progress_cb=None) -> int:
             continue
         if not component.internal_prefixes:
             continue
+        if component.output_format in PLAIN_COMPONENT_FORMATS:
+            changed += apply_component_precision(
+                state_dict, component, component, SAFETENSORS_FLOAT_DTYPES
+            )
+            continue
+        rest = {
+            key: state_dict[key]
+            for key in source_precision_keys(
+                component.output_format, state_dict, state_dict, PLAIN_FORMATS
+            )
+        }
+        as_stored = dataclasses.replace(component, output_format="same")
         changed += apply_component_precision(
-            state_dict, component, component, SAFETENSORS_FLOAT_DTYPES
+            rest, as_stored, as_stored, SAFETENSORS_FLOAT_DTYPES
         )
+        state_dict.update(rest)
     if changed and progress_cb:
         progress_cb(f"Applied component precision to {changed} tensor(s).")
     return changed
@@ -381,6 +403,14 @@ def _guard_unsupported_submodules(insp, label):
     from .checkpoint_inspector import unsupported_submodule_message
 
     message = unsupported_submodule_message(insp, label)
+    if message:
+        raise MergeError(message)
+
+
+def _guard_kept_components(insp, selections, label):
+    """Rejects a B or C that cannot be opened because the component it lacks is
+    being kept from Model A, before any engine is loaded."""
+    message = missing_kept_components_message(insp, selections, label)
     if message:
         raise MergeError(message)
 
@@ -756,6 +786,7 @@ def _blend_in_model(
     tag: str,
     with_clip: bool,
     with_vae: bool,
+    component_files: tuple[str, ...] | None,
     use_global_modules: bool,
     keep_float32: bool,
     target_device,
@@ -767,13 +798,16 @@ def _blend_in_model(
     the time this returns. A module the model does not have keeps what the
     blend already holds, as a module missing from B does.
 
+    component_files: on the AIO path, what Model A was opened with. None reads
+    the global module list instead.
+
     Returns the modules merged and the names skipped, per component, and the
     model's block count when it is an Anima of another generation.
     """
     if progress_cb:
         progress_cb(f"Loading {tag}: {member.name}...")
     engine = _load_engine(
-        checkpoint_info.filename, use_global_modules=use_global_modules, keep_float32=keep_float32
+        checkpoint_info.filename, component_files, use_global_modules=use_global_modules, keep_float32=keep_float32
     )
     merged = {"unet": 0, "clip": 0, "vae": 0}
     skipped: dict[str, list[str]] = {"unet": [], "clip": [], "vae": []}
@@ -891,7 +925,8 @@ def merge_checkpoints(
     # traditional path, unchanged down to the global module list it reads.
     selections = _parse_component_selections(component_selections)
     try:
-        composition = plan_merge_composition(save_mode, selections)
+        modular = needs_component_plan(save_mode, selections)
+        composition = None if modular else plan_merge_composition(save_mode)
     except ComponentValidationError as e:
         raise MergeError(str(e)) from e
 
@@ -917,6 +952,7 @@ def merge_checkpoints(
             insp = inspect_checkpoint(info.filename)
             fam = get_model_family(insp.get("architecture", ""))
             _guard_unsupported_submodules(insp, label)
+            _guard_kept_components(insp, selections, label)
             _guard_anima_block_order(p_insp, insp, fam_a, fam, label)
             if fam_a != "other" and fam != "other" and fam_a != fam:
                 arch_a = p_insp.get("architecture", "Unknown")
@@ -937,13 +973,17 @@ def merge_checkpoints(
     # a missing component costs a load rather than a whole merge. The engine it
     # loads is the one the merge then uses -- loading A twice would double the
     # most expensive step for nothing.
-    if composition.modular:
+    if modular:
         if progress_cb:
             progress_cb("Resolving components...")
         with float32_source_storage(backend.args.dynamic_args, primary_info.filename) if fp32 else contextlib.nullcontext():
             composition, engine_a = _compose_modular_primary(
                 primary_info, selections, save_mode, progress_cb
             )
+        plan, clip_output_format, vae_output_format = resolve_component_formats(
+            composition.plan, clip_output_format, vae_output_format
+        )
+        composition = dataclasses.replace(composition, plan=plan)
     else:
         if progress_cb:
             progress_cb("Loading Primary Model (A)...")
@@ -961,6 +1001,7 @@ def merge_checkpoints(
                 progress_cb(f"Loading {shares[1].label}: {shares[1].name}..." if shares else "Loading Secondary Model (B)...")
             engine_b = _load_engine(
                 secondary_info.filename,
+                composition.primary_files if modular else None,
                 use_global_modules=composition.secondary_uses_global_modules,
                 keep_float32=fp32,
             )
@@ -972,6 +1013,7 @@ def merge_checkpoints(
                 progress_cb("Loading Tertiary Model (C)...")
             engine_c = _load_engine(
                 tertiary_info.filename,
+                composition.primary_files if modular else None,
                 use_global_modules=composition.secondary_uses_global_modules,
                 keep_float32=fp32,
             )
@@ -1096,6 +1138,8 @@ def merge_checkpoints(
             bake_vae and bake_vae not in ("original", "none", "")
         )
         strip_vae = composition.allow_bake_vae and bake_vae == "none"
+        if not composition.allow_bake_vae:
+            bake_vae = None  # nor should the recipe name a VAE that was never baked
 
         if composition.merge_vae and not is_custom_vae and not strip_vae and vae_a is not None:
             if progress_cb:
@@ -1128,6 +1172,7 @@ def merge_checkpoints(
                 tag=f"{member.label}, {position} of {len(shares)}",
                 with_clip=composition.merge_text_encoder,
                 with_vae=composition.merge_vae and not is_custom_vae and not strip_vae,
+                component_files=composition.primary_files if modular else None,
                 use_global_modules=composition.secondary_uses_global_modules,
                 keep_float32=fp32,
                 target_device=target_device,
@@ -1233,6 +1278,7 @@ def merge_checkpoints(
             if clip_a is not None:
                 clip_sd = live_state_dict(clip_a)
                 clip_sd.update(clip_overrides)
+                clip_sd = encoder_state_dict_for_saving(clip_sd, engine_a.model_config)
                 # Per-component precision runs on the internal state dict,
                 # before the architecture applies its save namespace: the slot
                 # namespaces are the internal ones, and after serialisation
@@ -1253,8 +1299,8 @@ def merge_checkpoints(
             if not is_custom_vae and not strip_vae and vae_a is not None:
                 vae_sd = live_state_dict(vae_a)
                 vae_sd.update(vae_overrides)
-                _apply_plan_precision(vae_sd, composition.plan, "vae", progress_cb)
                 processed_vae = engine_a.model_config.process_vae_state_dict_for_saving(vae_sd)
+                _apply_plan_precision(processed_vae, composition.plan, "vae", progress_cb)
                 vae_output_keys.update(processed_vae)
                 sd.update(processed_vae)
         else:
@@ -1302,6 +1348,8 @@ def merge_checkpoints(
             same_source_keys.update(source_precision_keys(clip_output_format, clip_output_keys, sd, PLAIN_FORMATS))
         if save_mode == "full" and not is_custom_vae:
             same_source_keys.update(source_precision_keys(vae_output_format, vae_output_keys, sd, PLAIN_FORMATS))
+        # Selected components already took the precision of their own file.
+        same_source_keys -= component_output_keys(sd, composition.plan)
         if same_source_keys:
             restored, precision_warning = try_match_source_dtypes(
                 sd, primary_info.filename, same_source_keys, SAFETENSORS_FLOAT_DTYPES
