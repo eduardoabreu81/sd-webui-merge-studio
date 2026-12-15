@@ -312,6 +312,7 @@ def repair_handler(id_task, checkpoint_name: str, mode: str, new_filename: str):
             if not new_filename.endswith(".safetensors"):
                 new_filename += ".safetensors"
             dst = os.path.join(os.path.dirname(path), new_filename)
+            _refuse_existing(dst)
             result = quant_repair.repair(path, dst, progress_cb=progress_cb)
 
         if result["output"] is None:
@@ -416,6 +417,16 @@ ANIMA_EXTEND_RULE_CHOICES = [
 ANIMA_EXTEND_RULE_BY_LABEL = dict(ANIMA_EXTEND_RULE_CHOICES)
 
 
+def _refuse_existing(path: str) -> None:
+    """Stop before any work when the output name is taken.
+
+    The writers replace whatever is at the path, which may even be one of the
+    models being read.
+    """
+    if os.path.exists(path):
+        raise ValueError(f"{os.path.basename(path)} already exists; pick another name.")
+
+
 def _format_size(path: str) -> str:
     if not os.path.exists(path):
         return "N/A"
@@ -504,6 +515,7 @@ def bake_handler(
         if not output_filename.endswith(".safetensors"):
             output_filename += ".safetensors"
         output_path = os.path.join(sd_models.model_path, output_filename)
+        _refuse_existing(output_path)
 
         output_format = FORMAT_LABEL_TO_KEY.get(format_label, "same")
         clip_output_format = FORMAT_LABEL_TO_KEY.get(clip_format_label, "same")
@@ -1260,9 +1272,8 @@ def merge_handler(
             output_filename += ".safetensors"
         output_path = os.path.join(sd_models.model_path, output_filename)
         final_path = output_path
+        _refuse_existing(final_path)
         if test_first:
-            if os.path.exists(final_path):
-                raise ValueError(f"{os.path.basename(final_path)} already exists; pick another name to keep the test merge under.")
             output_path = trial_merges.trial_path(final_path)
 
         progress_cb = _make_progress_cb("merge")
@@ -1488,6 +1499,7 @@ def quantize_handler(id_task, checkpoint_name: str, format_label: str, save_mode
         if not output_filename.endswith(".safetensors"):
             output_filename += ".safetensors"
         output_path = os.path.join(sd_models.model_path, output_filename)
+        _refuse_existing(output_path)
 
         progress_cb = _make_progress_cb("quantize")
 
@@ -1633,8 +1645,7 @@ def extract_run_handler(
         if not name.endswith(".safetensors"):
             name += ".safetensors"
         output_path = os.path.join(_lora_output_dir(), name)
-        if os.path.exists(output_path):
-            raise ValueError(f"{name} already exists; pick another name.")
+        _refuse_existing(output_path)
 
         # The console too: it is where a long run is watched from when the page
         # is on another machine, or was reloaded mid-run.
@@ -1802,8 +1813,7 @@ def lora_merge_run_handler(id_task, *args):
         if not name.endswith(".safetensors"):
             name += ".safetensors"
         output_path = os.path.join(_lora_output_dir(), name)
-        if os.path.exists(output_path):
-            raise ValueError(f"{name} already exists; pick another name.")
+        _refuse_existing(output_path)
 
         console = ConsoleProgress("modules")
 
