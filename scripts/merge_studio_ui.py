@@ -23,6 +23,7 @@ from merge_studio import (  # noqa: E402
     checkpoint_quantize,
     component_recipes,
     component_ui,
+    block_layout,
     elemental_weights,
     lora_bake,
     lora_extract,
@@ -968,6 +969,37 @@ def _anima_block_count(checkpoint_name: str) -> int | None:
     return blocks if isinstance(blocks, int) and blocks > 0 else None
 
 
+_block_layout_cache: dict = {}
+
+
+def _weightable_layout(checkpoint_name: str):
+    """The blocks per-block rules can name in Model A, or None when this
+    architecture takes no rules.
+
+    Read from the file's own tensor names, so a rule is checked against the
+    blocks and modules that are really there. Kept for the last few models
+    because the preview asks again on every keystroke.
+    """
+    info = _get_cached_checkpoint_info(checkpoint_name)
+    if not info or info.get("error"):
+        return None
+    try:
+        path = _checkpoint_path(checkpoint_name)
+        key = (path, os.path.getmtime(path))
+        if key not in _block_layout_cache:
+            header, _ = read_safetensors_header(path)
+            while len(_block_layout_cache) >= 8:
+                _block_layout_cache.pop(next(iter(_block_layout_cache)), None)
+            _block_layout_cache[key] = block_layout.layout_from_keys(
+                k for k in header if k != "__metadata__"
+            )
+        layout = _block_layout_cache[key]
+    except Exception:
+        return None
+    is_anima = get_model_family(info.get("architecture", "")) == "anima"
+    return layout if block_layout.supports_block_weights(layout, is_anima) else None
+
+
 def text_stage_visibility(primary_name: str, format_label: str = ""):
     """The text-stage option is on screen only where it changes the file: a
     Krea 2 Model A going to a format whose default selection leaves those
@@ -982,16 +1014,15 @@ def block_weights_visibility(primary_name: str, interp_label: str = ""):
     """Per-block weights are shown when they can do something, and absent
     otherwise.
 
-    Two conditions, both structural. **Anima**, because `L00-L27` assumes one
-    numbered stack of blocks, which SDXL's three sections and Flux's two
-    parallel series are not. And **a mode that blends**: the rules replace the
-    Multiplier per layer, and No Interpolation has no multiplier to replace --
-    it copies Model A through.
+    Two conditions, both structural. **Blocks the rules can name**, which is
+    Anima, Krea 2 and the SD UNets -- see `block_layout`. And **a mode that
+    blends**: the rules replace the Multiplier per block, and No Interpolation
+    has no multiplier to replace -- it copies Model A through.
 
     Not disabled with an explanation, not greyed out -- absent. Offering a
     control that cannot work is worse than not offering it.
     """
-    if _anima_block_count(primary_name) is None:
+    if _weightable_layout(primary_name) is None:
         return gr.update(visible=False)
     try:
         blends = merge_modes.merge_mode(
@@ -1046,12 +1077,12 @@ def block_weights_preview(primary_name: str, text: str, multiplier: float):
     gives a finished merge, so what is on screen while typing is what the
     resulting checkpoint will report.
     """
-    blocks = _anima_block_count(primary_name)
+    layout = _weightable_layout(primary_name)
     spec = elemental_weights.spec_with_base(
         elemental_weights.parse_weight_spec(text or ""), float(multiplier or 0.0)
     )
-    problems = elemental_weights.validate_spec(spec, blocks)
-    return elemental_weights.format_weight_editor_html(spec, blocks, problems)
+    problems = elemental_weights.editor_problems(spec, layout)
+    return elemental_weights.format_weight_editor_html(spec, layout, problems)
 
 
 def import_block_weights(checkpoint_name: str):
@@ -2009,25 +2040,25 @@ def create_merge_studio_tab():
                     ),
                 )
 
-                # Anima only, and absent rather than disabled for everything
-                # else -- see `block_weights_visibility`. Collapsed, because
+                # Absent rather than disabled for a model the rules cannot
+                # address -- see `block_weights_visibility`. Collapsed, because
                 # the merge tab already has three accordions and a uniform
                 # merge is what almost every run wants.
                 with gr.Accordion(
-                    "Per-block weights (Anima)", open=False, visible=False
+                    "Per-block weights", open=False, visible=False
                 ) as block_weights_accordion:
                     gr.Markdown(
-                        "Weight individual layers differently from the Multiplier. One rule per line, "
-                        "written the way the recipes already record them: "
-                        "`L05-L09:self_attn.q_proj self_attn.k_proj:0.08`  — a layer range, the module "
-                        "names it applies to, and the weight. Layers no rule names merge at the "
-                        "Multiplier. **Where two rules overlap, the later one wins.**"
+                        "Weight parts of the model differently from the Multiplier. One rule per line: "
+                        "a block or a range of blocks, the names inside it, and how much of Model B to take. "
+                        "`L05-L09:attn:0.3` changes only the attention of those blocks, and `L05-L09:0.3` the "
+                        "whole blocks. Whatever no rule names merges at the Multiplier, and so do the text "
+                        "encoder and the VAE. **Where two rules overlap, the later one wins.**"
                     )
                     merge_block_weights = gr.Textbox(
                         label="Rules",
                         lines=4,
                         max_lines=12,
-                        placeholder="L05-L09:self_attn.q_proj self_attn.k_proj:0.08",
+                        placeholder="One rule per line. The names this model uses are listed below.",
                     )
                     with gr.Row(equal_height=True):
                         # Every checkpoint, not only the ones that carry

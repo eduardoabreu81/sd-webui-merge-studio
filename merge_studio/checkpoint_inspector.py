@@ -18,6 +18,7 @@ import struct
 from typing import Any
 
 from .anima_remap import block_count_from_keys
+from .block_layout import layout_from_keys
 from .merge_lineage import render_lineage_html
 from .architecture_guess import (
     anima_generation,
@@ -812,6 +813,9 @@ def inspect_checkpoint(filepath: str) -> dict[str, Any]:
         # provisional hint -- a loaded engine's capability profile overrides it.
         "architecture_id": architecture_id,
         "block_count": block_count_from_keys(keys),
+        # Every numbered block by the name a per-block rule gives it, for the
+        # models whose blocks are not one plain stack.
+        "block_labels": layout.labels if (layout := layout_from_keys(keys)) else [],
         "precision": precision,
         "total_tensors": len(keys),
         # A coarse presence summary, kept for the dashboards. It answers "are
@@ -1338,7 +1342,7 @@ _RATIO_FIELDS = (
 )
 
 
-def _format_recipe_ratios(recipe: dict[str, Any], block_count: Any) -> str:
+def _format_recipe_ratios(recipe: dict[str, Any], block_count: Any, block_labels=None) -> str:
     """The ratio of a block-weighted merge, drawn rather than omitted.
 
     A recipe written by a tool with per-block weights has no scalar multiplier
@@ -1383,7 +1387,7 @@ def _format_recipe_ratios(recipe: dict[str, Any], block_count: Any) -> str:
             "<div style='margin-top:12px;'>"
             f"<div style='font-size:11px;text-transform:uppercase;color:#f97316;"
             f"font-weight:700;margin-bottom:6px;'>{label} &mdash; per-block weights</div>"
-            + format_weight_profile_html(spec, blocks)
+            + format_weight_profile_html(spec, block_labels or blocks)
             + "</div>"
         )
 
@@ -1576,7 +1580,9 @@ def format_recipe_dashboard_html(info: dict[str, Any]) -> str:
                 f"Recorded by <code>{_esc(tool)}</code></div>"
             )
 
-        math_html += tool_html + _format_recipe_ratios(recipe, info.get("block_count"))
+        math_html += tool_html + _format_recipe_ratios(
+            recipe, info.get("block_count"), info.get("block_labels")
+        )
 
         # Lookup model names from models dict
         p_hash = recipe.get("primary_model_hash", "")

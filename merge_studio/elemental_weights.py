@@ -6,7 +6,8 @@ as a base plus a list of overrides::
     0,L05-L09:self_attn.q_proj self_attn.k_proj:0.08,L15-L27:mlp.layer1:0.50
 
 The base applies everywhere; each rule replaces it for a range of layers and a
-set of module names. Ten rules in one merge is ordinary, several of them
+set of module names. A rule with no names covers the whole block, `L05:0.3` is a
+range of one, and `block_layout` lists the block names each architecture has. Ten rules in one merge is ordinary, several of them
 overlapping, which is why a recipe like this is unreadable as text and has to be
 resolved and drawn.
 
@@ -30,18 +31,26 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from . import block_layout
+from .block_layout import as_layout, range_label
 from .checkpoint_inspector import _esc
 
-#: ``L<start>-L<end>:<module> <module>:<weight>``
+#: ``<block>-<block>:<module> <module>:<weight>``, the end and the modules
+#: optional
 _RULE = re.compile(
-    r"^\s*L\s*(\d+)\s*-\s*L\s*(\d+)\s*:\s*(.+?)\s*:\s*([-+]?\d*\.?\d+)\s*$",
+    rf"^\s*({block_layout.TAG_PATTERN})(?:\s*-\s*({block_layout.TAG_PATTERN}))?"
+    r"(?:\s*:\s*(.+?))?\s*:\s*([-+]?\d*\.?\d+)\s*$",
     re.IGNORECASE,
 )
 
 
 @dataclass(frozen=True)
 class ElementalRule:
-    """One override: these modules, in these layers, at this weight."""
+    """One override: these modules, in these layers, at this weight.
+
+    `start` and `end` are `block_layout` positions; for an `L` block that is the
+    layer number itself. No targets means every module of the block.
+    """
 
     start: int
     end: int
@@ -61,7 +70,11 @@ class ElementalRule:
         (``net.blocks.20.mlp.layer1.weight``). Matching on containment keeps
         both callers working without either having to normalise first.
         """
-        return any(t and t in module_path for t in self.targets)
+        return not self.targets or any(t and t in module_path for t in self.targets)
+
+    @property
+    def span(self) -> str:
+        return range_label(self.start, self.end)
 
 
 @dataclass
@@ -120,15 +133,22 @@ def parse_weight_spec(text: str) -> WeightSpec:
         if not match:
             spec.errors.append(f"Could not read rule: {part.strip()}")
             continue
-        start, end, targets, weight = match.groups()
-        start, end = int(start), int(end)
+        first, last, targets, weight = match.groups()
+        start = block_layout.parse_tag(first)
+        end = block_layout.parse_tag(last) if last else start
+        if not block_layout.can_span(start, end):
+            spec.errors.append(
+                f"Could not read rule: {part.strip()} (a range cannot run from "
+                f"{block_layout.label(start)} to {block_layout.label(end)})"
+            )
+            continue
         if start > end:
             start, end = end, start
         rules.append(
             ElementalRule(
                 start=start,
                 end=end,
-                targets=tuple(t for t in targets.split() if t),
+                targets=tuple((targets or "").split()),
                 weight=float(weight),
                 raw=part.strip(),
             )
@@ -189,34 +209,87 @@ def spec_with_base(spec: WeightSpec, base: float) -> WeightSpec:
     )
 
 
-def validate_spec(spec: WeightSpec, blocks: int | None) -> list[str]:
+def validate_spec(spec: WeightSpec, blocks) -> list[str]:
     """Everything wrong with a spec, in the words the person typing it needs.
 
-    Two kinds of problem. A rule that did not parse is already in
-    `spec.errors`. A rule that parsed but names layers this checkpoint does
+    Three kinds of problem. A rule that did not parse is already in
+    `spec.errors`. A rule that parsed but names blocks this checkpoint does
     not have is worse, because it is silent: it simply never fires, and the
-    merge comes out uniform where the author expected a weighted band.
+    merge comes out uniform where the author expected a weighted band. A rule
+    whose module names belong to another architecture is silent the same way,
+    and is what importing an Anima recipe into a Krea 2 merge produces.
+
+    A message that says "still applies" is a warning; every other one is a
+    rule that does nothing.
 
     `blocks` comes from the checkpoint, never from a control -- Anima ships as
     28, 40 or 52, and a free-running number would let someone write a rule for
     layer 40 of a 28-block model and see a profile that cannot happen.
     """
     problems = list(spec.errors)
-    if not blocks:
+    layout = as_layout(blocks)
+    if layout is None:
         return problems
+    stack = layout.count("L")
     for rule in spec.rules:
-        if rule.start >= blocks:
+        in_stack = block_layout.section_of(rule.start) == "L"
+        if in_stack and stack:
+            if rule.start >= stack:
+                problems.append(
+                    f"{rule.span} is past the end of this "
+                    f"model: it has {stack} blocks, numbered L00-L{stack - 1:02d}."
+                )
+                continue
+            if rule.end >= stack:
+                problems.append(
+                    f"{rule.span} runs past L{stack - 1:02d}; "
+                    f"this model has {stack} blocks. The rule still applies up to "
+                    f"L{stack - 1:02d}."
+                )
+        elif rule.start not in layout.positions or rule.end not in layout.positions:
+            # Not clipped, unlike the stack: an SD 1.5 preset written to IN11
+            # puts its blocks at other depths than SDXL's nine do.
             problems.append(
-                f"L{rule.start:02d}-L{rule.end:02d} is past the end of this "
-                f"model: it has {blocks} blocks, numbered L00-L{blocks - 1:02d}."
+                f"{rule.span} is not in this model, whose blocks are "
+                f"{layout.describe()}."
             )
-        elif rule.end >= blocks:
-            problems.append(
-                f"L{rule.start:02d}-L{rule.end:02d} runs past L{blocks - 1:02d}; "
-                f"this model has {blocks} blocks. The rule still applies up to "
-                f"L{blocks - 1:02d}."
-            )
+            continue
+        problems.extend(_dead_targets(rule, layout))
     return problems
+
+
+def _dead_targets(rule: ElementalRule, layout) -> list[str]:
+    """Module names a rule gives that nothing in its blocks answers to."""
+    if not layout.modules:
+        return []
+    dead = [t for t in rule.targets if not layout.has_module(t, rule.start, rule.end)]
+    if not dead:
+        return []
+    hint = block_layout.syntax_hint(layout)[1]
+    ending = (
+        f"Names that work here: {hint}."
+        if len(dead) == len(rule.targets)
+        else "The rest of the rule still applies."
+    )
+    return [f"Nothing in {rule.span} is called {' or '.join(dead)}. {ending}"]
+
+
+def editor_problems(spec: WeightSpec, blocks) -> list[str]:
+    """`validate_spec` for rules someone typed, where a first line that is
+    neither a number nor a rule is a typing mistake.
+
+    In a downloaded recipe it is a component list and means something. Here it
+    would drop the base to 0 for the whole model without a word.
+    """
+    problems = validate_spec(spec, blocks)
+    if spec.text_base:
+        problems.insert(0, f"Could not read rule: {spec.text_base}")
+    return problems
+
+
+#: The row for modules no rule names, and what a whole-block rule is listed as.
+ALL_MODULES = "(all modules)"
+OTHER_MODULES = "(everything else)"
 
 
 @dataclass(frozen=True)
@@ -244,7 +317,13 @@ def overlaps(spec: WeightSpec) -> list[Overlap]:
     found: list[Overlap] = []
     for i, first in enumerate(spec.rules):
         for second in spec.rules[i + 1 :]:
-            shared = set(first.targets) & set(second.targets)
+            if not second.targets:
+                # A whole-block rule buries everything before it.
+                shared = set(first.targets) or {ALL_MODULES}
+            else:
+                # The other way round is how exceptions are written: the block
+                # at one weight, then one part of it at another.
+                shared = set(first.targets) & set(second.targets)
             low, high = max(first.start, second.start), min(first.end, second.end)
             if not shared or low > high:
                 continue
@@ -261,13 +340,15 @@ class ProfileRow:
 
     target: str
     weights: list[float]
+    #: Whether each block has such a module at all; empty when not known.
+    present: tuple[bool, ...] = ()
 
     @property
     def is_flat(self) -> bool:
         return len(set(self.weights)) <= 1
 
 
-def weight_profile(spec: WeightSpec, blocks: int) -> list[ProfileRow]:
+def weight_profile(spec: WeightSpec, blocks) -> list[ProfileRow]:
     """The resolved weight of every target in every block.
 
     This is what makes the recipe legible. Ten rules with a base of 0.0 is not
@@ -275,33 +356,49 @@ def weight_profile(spec: WeightSpec, blocks: int) -> list[ProfileRow]:
     cell per layer it reads at a glance -- which module the merge touched, over
     which depth of the network, and how hard.
     """
+    layout = as_layout(blocks)
     targets = sorted({t for rule in spec.rules for t in rule.targets})
-    if not targets:
-        return [ProfileRow(target="(all modules)", weights=[spec.effective_base] * blocks)]
-
-    return [
+    rows = [
         ProfileRow(
             target=target,
-            weights=[resolve_weight(spec, block, target) for block in range(blocks)],
+            weights=[resolve_weight(spec, block, target) for block in layout.positions],
+            present=tuple(layout.has_module(target, p, p) for p in layout.positions)
+            if layout.modules
+            else (),
         )
         for target in targets
     ]
+    if not targets or any(not rule.targets for rule in spec.rules):
+        # Resolved against no name, so only the whole-block rules answer.
+        rows.append(
+            ProfileRow(
+                target=OTHER_MODULES if targets else ALL_MODULES,
+                weights=[resolve_weight(spec, block, "") for block in layout.positions],
+            )
+        )
+    return rows
 
 
 # --- Presentation ----------------------------------------------------------
 
 
-def _cell(weight: float) -> str:
+def _cell(weight: float, where: str = "", absent: bool = False) -> str:
     """One layer of one module, shaded by how much of B it takes.
 
     Colour rather than a number, because the grid can be twelve rows of
     twenty-eight and the question it answers is "where does this merge act",
     not "what is cell 17". The exact value is in the tooltip.
     """
+    if absent:
+        return (
+            "<span style='display:inline-block;width:11px;height:14px;"
+            f"border-bottom:1px solid rgba(255,255,255,0.12);' title='{where}no such module'></span>"
+        )
     if weight <= 0:
         return (
             "<span style='display:inline-block;width:11px;height:14px;"
-            "background:rgba(255,255,255,0.04);border-radius:1px;' title='0'></span>"
+            "background:rgba(255,255,255,0.04);border-radius:1px;' "
+            f"title='{where}0'></span>"
         )
     # Clamped so a rule above 1.0 still reads as "full" instead of overflowing.
     intensity = min(abs(weight), 1.0)
@@ -310,11 +407,25 @@ def _cell(weight: float) -> str:
     return (
         f"<span style='display:inline-block;width:11px;height:14px;"
         f"background:rgba({colour},{alpha:.2f});border-radius:1px;' "
-        f"title='{weight:g}'></span>"
+        f"title='{where}{weight:g}'></span>"
     )
 
 
-def format_weight_profile_html(spec: WeightSpec, blocks: int) -> str:
+def _strip(row: ProfileRow, layout) -> str:
+    """One row of cells, with a gap where one section ends and the next starts."""
+    cells = []
+    previous = None
+    for i, (position, weight) in enumerate(zip(layout.positions, row.weights)):
+        section = block_layout.section_of(position)
+        if previous is not None and section != previous:
+            cells.append("<span style='display:inline-block;width:6px;'></span>")
+        previous = section
+        absent = bool(row.present) and not row.present[i]
+        cells.append(_cell(weight, f"{block_layout.label(position)}: ", absent))
+    return "".join(cells)
+
+
+def format_weight_profile_html(spec: WeightSpec, blocks) -> str:
     """The recipe's ratio, drawn.
 
     Everything here came out of a downloaded header, so it is escaped on the
@@ -346,10 +457,11 @@ def format_weight_profile_html(spec: WeightSpec, blocks: int) -> str:
             f"<b style='color:#f97316;'>{base:g}</b> across every block.</div>"
         ) + error_html
 
+    layout = as_layout(blocks)
     rows = "".join(
         "<div style='display:flex;align-items:center;gap:8px;margin-bottom:2px;'>"
         f"<span style='min-width:190px;font-size:11px;color:#e5e7eb;'>{_esc(row.target)}</span>"
-        f"<span style='display:flex;gap:1px;'>{''.join(_cell(w) for w in row.weights)}</span>"
+        f"<span style='display:flex;gap:1px;'>{_strip(row, layout)}</span>"
         "</div>"
         for row in weight_profile(spec, blocks)
     )
@@ -358,7 +470,7 @@ def format_weight_profile_html(spec: WeightSpec, blocks: int) -> str:
     overlap_html = ""
     if found:
         items = "".join(
-            f"<li><code>{_esc(o.target)}</code> in layers {o.layers[0]}&ndash;{o.layers[1]}: "
+            f"<li><code>{_esc(o.target)}</code> in {range_label(*o.layers)}: "
             f"{o.weights[0]:g} overridden by {o.weights[1]:g}</li>"
             for o in found
         )
@@ -378,7 +490,8 @@ def format_weight_profile_html(spec: WeightSpec, blocks: int) -> str:
         "<span>0</span>"
         + "".join(_cell(i / 8) for i in range(9))
         + "<span>1</span>"
-        "<span style='margin-left:10px;'>each cell is one layer, left to right</span>"
+        "<span style='margin-left:10px;'>each cell is one block, left to right: "
+        f"{layout.describe()}</span>"
         "</div>"
     )
 
@@ -386,14 +499,14 @@ def format_weight_profile_html(spec: WeightSpec, blocks: int) -> str:
         "<div style='font-size:11.5px;color:#9ca3af;margin-bottom:6px;'>"
         f"Base <b style='color:#f97316;'>{spec.effective_base:g}</b>, "
         f"overridden by {len(spec.rules)} rule{'s' if len(spec.rules) != 1 else ''} "
-        f"across {blocks} blocks</div>"
+        f"across {len(layout.positions)} blocks</div>"
     )
 
     return header + rows + scale + overlap_html + error_html
 
 
 def format_weight_editor_html(
-    spec: WeightSpec, blocks: int | None, problems: list[str]
+    spec: WeightSpec, blocks, problems: list[str]
 ) -> str:
     """The live profile under the editor: what the rules will do, and what is
     wrong with them.
@@ -404,7 +517,8 @@ def format_weight_editor_html(
     parser does not have -- a rule for L40 of a 28-block model parses perfectly
     and still cannot fire.
     """
-    if not blocks:
+    layout = as_layout(blocks)
+    if layout is None:
         return (
             "<div style='font-size:12px;color:#9ca3af;'>Select a Primary Model "
             "(A) to see how many blocks these rules have to work with.</div>"
@@ -421,14 +535,16 @@ def format_weight_editor_html(
         )
 
     if not spec.rules:
+        example, names = block_layout.syntax_hint(layout)
         return problem_html + (
-            "<div style='font-size:12px;color:#9ca3af;'>No rules yet &mdash; every "
-            "layer merges at the Multiplier. One rule per line or comma, written as "
-            "<code style='color:#f97316;'>L05-L09:self_attn.q_proj self_attn.k_proj:0.08</code>"
-            "</div>"
+            "<div style='font-size:12px;color:#9ca3af;line-height:1.6;'>No rules yet &mdash; "
+            "every block merges at the Multiplier.<br>"
+            f"This model's blocks: <b style='color:#e5e7eb;'>{layout.describe()}</b>.<br>"
+            f"Example: <code style='color:#f97316;'>{example}</code><br>"
+            f"Names: {names}.</div>"
         )
 
-    return problem_html + format_weight_profile_html(spec, blocks)
+    return problem_html + format_weight_profile_html(spec, layout)
 
 
 #: An Anima 28-block checkpoint carries 28 DiT blocks plus 6

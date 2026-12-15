@@ -77,7 +77,8 @@ https://github.com/eduardoabreu81/sd-webui-merge-studio
 | **LoRA & VAE baking** | Bake up to 10 LoRAs and a custom VAE into a checkpoint, each at its own strength. | [LoRA Tools](../../wiki/LoRA-Tools) |
 | **LoRA merge** | Combine up to six LoRAs into one adapter, exactly, on a tab of its own. | [LoRA Tools](../../wiki/LoRA-Tools) |
 | **LoRA extraction** | Turn what a finetune changed into a LoRA: pick the model it started from and the finetune, and choose a rank. Works best with FP32, FP16 or BF16 files. FP8 and INT8 files work too when you allow them: INT8 comes close to full precision, while FP8 can lose a subtle finetune. Other quantized formats are refused. | [LoRA Tools](../../wiki/LoRA-Tools) |
-| **Anima merges** | Merge across Anima generations with automatic block mapping, and weight chosen layers differently from the rest. | [Anima Merges](../../wiki/Anima-Merges) |
+| **Per-block weights** | Take more of Model B in some parts of the model and less in others, such as its attention or only its final blocks. A strip under the rules shows what each block will receive. For Anima, Krea 2 (including its text fusion stage), SDXL and SD 1.5. | [Merge Modes](../../wiki/Merge-Modes) |
+| **Anima merges** | Merge across Anima generations with automatic block mapping. | [Anima Merges](../../wiki/Anima-Merges) |
 | **Recipes** | Save the whole setup as JSON and load it back, including an AIO's components and a DARE seed. Loading checks every model and LoRA: files you moved or renamed are found again, and any that are missing or were replaced by a new version under the same name are listed before you merge. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
 | **Inspector** | Read architecture, components, lineage, baked LoRAs and raw metadata — including merges made in other tools. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
 | **Named outputs** | Every file Merge Studio saves — merges, bakes, conversions, merged and extracted LoRAs — records its architecture (MOSS-Image, Krea 2, Qwen-Image 2.1, Anima and the rest) in its metadata, readable by other tools too. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
@@ -202,7 +203,7 @@ Merge Studio supports the model families and file formats that Forge Neo can loa
 | :--- | :--- |
 | Convert, quantize, or bake a single model | Any compatible model Forge Neo can load |
 | Merge checkpoints | Models with compatible architectures and tensor shapes |
-| Weight layers individually | Anima checkpoints |
+| Weight blocks individually | Anima, Krea 2, SDXL (including Pony and Illustrious), and SD 1.5 checkpoints |
 | Cross-generation Anima merge | Supported when the newer, larger model is Model A |
 | Merge LoRAs into one LoRA | Plain LoRA / LoCon adapters of the same architecture |
 | Read a merge made in another tool | Recipes written by other mergers, and ComfyUI workflows |

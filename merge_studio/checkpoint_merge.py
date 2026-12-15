@@ -52,6 +52,7 @@ from .component_bundle import (
 )
 from .forge_capabilities import vae_key_prefix_for_saving
 from . import anima_remap
+from . import block_layout
 from . import elemental_weights
 from .loose_parameters import merge_loose_parameters
 from .merge_precision import bake_patches, float32_source_storage, forced_lora_compute_dtype, fp32_notes, live_state_dict, upcast_to_float32
@@ -507,7 +508,7 @@ def _merge_module_tree(
 
     weight_spec / block_index: per-block weights. `weight_spec` is a parsed
     `elemental_weights.WeightSpec` whose base is already the multiplier, and
-    `block_index` turns a module path into the layer number the rules were
+    `block_index` turns a module path into the block position the rules were
     written against. Both or neither -- with either missing the merge is
     uniform, which is what every merge was before this.
     """
@@ -691,11 +692,10 @@ def _per_block_spec(
 ):
     """The parsed per-block rules for this merge, or None for a uniform one.
 
-    Refuses rather than ignores. Per-block weights are enabled for Anima only
-    -- `L00-L27` assumes one numbered stack, which SDXL's three sections and
-    Flux's two parallel series are not -- and a recipe carrying rules that
-    silently did nothing would produce a uniform merge under a name that says
-    otherwise.
+    Refuses rather than ignores. The rules name blocks by what
+    `block_layout` calls them, which covers Anima, Krea 2 and the SD UNets, and
+    a recipe carrying rules that silently did nothing would produce a uniform
+    merge under a name that says otherwise.
     """
     if not block_weights or not str(block_weights).strip():
         return None
@@ -707,19 +707,21 @@ def _per_block_spec(
             "replace. Clear the rules, or pick a mode that merges."
         )
 
-    if not anima_remap.is_anima_engine(engine_a):
+    layout = block_layout.layout_from_names(
+        name for name, _ in diffusion_a.named_modules()
+    )
+    if not block_layout.supports_block_weights(
+        layout, anima_remap.is_anima_engine(engine_a)
+    ):
         raise MergeError(
-            "Per-block weights are for Anima only. The layer syntax assumes one "
-            "numbered stack of blocks, which this architecture does not have. "
-            "Clear the per-block rules to merge it uniformly."
+            "Per-block weights work with Anima, Krea 2, SDXL and SD 1.5 models, and "
+            "Model A is none of them. Clear the per-block rules to merge it uniformly."
         )
 
     spec = elemental_weights.spec_with_base(
         elemental_weights.parse_weight_spec(block_weights), multiplier
     )
-    problems = elemental_weights.validate_spec(
-        spec, anima_remap.block_count(diffusion_a)
-    )
+    problems = elemental_weights.editor_problems(spec, layout)
     fatal = [p for p in problems if "still applies" not in p]
     if fatal:
         raise MergeError("Per-block weights: " + " ".join(fatal))
@@ -943,8 +945,8 @@ def merge_checkpoints(
                 progress_cb(anima_remap_note["message"])
 
         # Per-block weights apply to the diffusion model and nowhere else:
-        # the layer syntax names positions in one numbered stack, and neither
-        # the text encoder nor the VAE has one.
+        # the block names are positions in it, and neither the text encoder nor
+        # the VAE has any.
         # One generator for the whole merge, so the same seed reproduces the
         # same file. Only the stochastic modes ask for it.
         merge_rand = make_seeded_rand(seed, torch, target_device) if mode.needs_seed else None
@@ -973,7 +975,7 @@ def merge_checkpoints(
             rank=rank,
             c_is_a=c_is_a,
             weight_spec=unet_weight_spec,
-            block_index=anima_remap.main_block_index if unet_weight_spec else None,
+            block_index=block_layout.block_position if unet_weight_spec else None,
         )
 
         if clip_a is not None and composition.merge_text_encoder:

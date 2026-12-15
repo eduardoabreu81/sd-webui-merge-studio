@@ -154,11 +154,10 @@ class ClearAllTests(unittest.TestCase):
         self.assertIn('+ ["", "", ""]', self.handler)
 
 
-class PerBlockEditorIsAnimaOnlyTests(unittest.TestCase):
+class PerBlockEditorVisibilityTests(unittest.TestCase):
     def test_the_accordion_starts_hidden(self):
-        # It is absent for anything that is not Anima -- not disabled, not
-        # greyed out with an explanation. `L00-L27` assumes one numbered stack
-        # of blocks, which SDXL's three sections are not.
+        # It is absent for a model whose blocks the rules cannot name -- not
+        # disabled, not greyed out with an explanation.
         source = ui_source()
         accordion = source[source.index('gr.Accordion(\n                    "Per-block weights'):]
         self.assertIn("visible=False", accordion[:400])
@@ -169,7 +168,14 @@ class PerBlockEditorIsAnimaOnlyTests(unittest.TestCase):
         return handler[: handler.index("\n\n\ndef ")]
 
     def test_visibility_is_decided_by_the_architecture_and_not_a_name(self):
-        self.assertIn("_anima_block_count", self.visibility_handler())
+        self.assertIn("_weightable_layout", self.visibility_handler())
+
+    def test_the_preview_reads_the_same_blocks_as_the_visibility(self):
+        source = ui_source()
+        handler = source[source.index("def block_weights_preview("):]
+        handler = handler[: handler.index("\n\n\ndef ")]
+        self.assertIn("_weightable_layout(primary_name)", handler)
+        self.assertIn("editor_problems(spec, layout)", handler)
 
     def test_the_mode_also_has_to_be_one_that_blends(self):
         # The rules replace the Multiplier per layer, and No Interpolation has
