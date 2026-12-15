@@ -55,6 +55,7 @@ from . import anima_remap
 from . import block_layout
 from . import elemental_weights
 from . import multi_sum
+from .llm_adapter import find_adapter, restore_source_precision, without_adapter
 from .loose_parameters import merge_loose_parameters
 from .merge_precision import bake_patches, float32_source_storage, forced_lora_compute_dtype, fp32_notes, live_state_dict, upcast_to_float32
 from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, set_module_weight, to_cpu_contiguous_state_dict, weight_as_float
@@ -136,6 +137,7 @@ def _build_metadata(
     rank: int = LOW_RANK_DEFAULT,
     shares: list[dict] | None = None,
     share_infos: dict | None = None,
+    llm_adapter_merged: bool = False,
 ) -> dict:
     """shares / share_infos: a Multi Sum's `multi_sum.recipe_entries` and the
     checkpoint behind each name.
@@ -188,6 +190,10 @@ def _build_metadata(
         # Only when it differs from how every other merge runs.
         if merge_precision != "native":
             merge_recipe["merge_precision"] = merge_precision
+        # Files merged before this was recorded kept Model A's adapter unless
+        # the save was a full one, so the same recipe can give another file.
+        if llm_adapter_merged:
+            merge_recipe["llm_adapter"] = "merged"
         if quantize_text_stage:
             merge_recipe["quantize_text_stage"] = True
         if components:
@@ -482,8 +488,13 @@ def _merge_module_tree(
     rand=None,
     rank: int | None = None,
     c_is_a: bool = False,
+    leave_out: str = "",
 ) -> tuple[int, list[str]]:
-    """translate_name: optional f(name_in_a) -> name_in_b_and_c, or None when
+    """leave_out: the path of a submodule this walk must not touch, for Anima's
+    LLM adapter, which sits in the text encoder and merges with the diffusion
+    model.
+
+    translate_name: optional f(name_in_a) -> name_in_b_and_c, or None when
     the A-side module has no counterpart on the other side (used for
     cross-generation Anima merges, where B's block indices are shifted).
     Defaults to matching module names one-for-one.
@@ -532,6 +543,7 @@ def _merge_module_tree(
         weight_spec if weight_spec is not None and block_index is not None else None
     )
     named_a = dict(module_a.named_modules())
+    named_a = {n: named_a[n] for n in without_adapter(named_a, leave_out)}
     named_b = dict(module_b.named_modules()) if module_b is not None else {}
     named_c = dict(module_c.named_modules()) if module_c is not None else {}
 
@@ -775,8 +787,8 @@ def _blend_in_model(
     engine = _load_engine(
         checkpoint_info.filename, use_global_modules=use_global_modules, keep_float32=keep_float32
     )
-    merged = {"unet": 0, "clip": 0, "vae": 0}
-    skipped: dict[str, list[str]] = {"unet": [], "clip": [], "vae": []}
+    merged = {"unet": 0, "llm_adapter": 0, "clip": 0, "vae": 0}
+    skipped: dict[str, list[str]] = {"unet": [], "llm_adapter": [], "clip": [], "vae": []}
     try:
         incompat = detect_incompatible_engine(engine)
         if incompat:
@@ -789,9 +801,17 @@ def _blend_in_model(
         if remap and progress_cb:
             progress_cb(remap["message"])
 
+        clip_a = own.clip.cond_stage_model if getattr(own, "clip", None) else None
+        clip = theirs.clip.cond_stage_model if getattr(theirs, "clip", None) else None
+        adapter_name, adapter_a = find_adapter(clip_a)
+        _, adapter = find_adapter(clip)
+        restore_source_precision(adapter, checkpoint_info.filename)
+
         parts = [("unet", "UNet", diffusion_a, diffusion, remap.get("translate"))]
-        if with_clip and getattr(own, "clip", None) and getattr(theirs, "clip", None):
-            parts.append(("clip", "CLIP", own.clip.cond_stage_model, theirs.clip.cond_stage_model, None))
+        if adapter_a is not None:
+            parts.append(("llm_adapter", "LLM adapter", adapter_a, adapter, None))
+        if with_clip and clip_a is not None and clip is not None:
+            parts.append(("clip", "CLIP", clip_a, clip, None))
         if with_vae and getattr(own, "vae", None) and getattr(theirs, "vae", None):
             parts.append(("vae", "VAE", own.vae.first_stage_model, theirs.vae.first_stage_model, None))
 
@@ -800,6 +820,7 @@ def _blend_in_model(
                 module_a, module, None, INTERP_MULTI_SUM, member.ratio,
                 target_device=target_device,
                 translate_name=translate,
+                leave_out=adapter_name if key == "clip" else "",
                 progress_cb=(lambda i, t, n, title=title: progress_cb(f"Merging {title} of {tag} ({i}/{t}): {n}")) if progress_cb else None,
             )
             skipped[key] = [f"{member.label}: {name}" for name in missed]
@@ -807,7 +828,7 @@ def _blend_in_model(
     finally:
         # Every local holding a part of the model, or it stays until the frame
         # of a raised error is gone.
-        engine = theirs = diffusion = parts = module = None
+        engine = theirs = diffusion = clip = adapter = parts = module = None
         memory_management.soft_empty_cache()
         gc.collect()
 
@@ -991,11 +1012,23 @@ def merge_checkpoints(
         vae_b = engine_b.forge_objects.vae.first_stage_model if engine_b and getattr(engine_b.forge_objects, "vae", None) else None
         vae_c = engine_c.forge_objects.vae.first_stage_model if engine_c and getattr(engine_c.forge_objects, "vae", None) else None
 
+        # Anima's adapter belongs to the diffusion model and follows it in
+        # every save mode, at the precision its own file has.
+        adapter_name, adapter_a = find_adapter(clip_a)
+        _, adapter_b = find_adapter(clip_b)
+        _, adapter_c = find_adapter(clip_c)
+        for adapter, info in ((adapter_a, primary_info), (adapter_b, secondary_info), (adapter_c, tertiary_info)):
+            if adapter is not None:
+                restore_source_precision(adapter, info.filename)
+        adapter = None
+
         if fp32:
             # Before picking the device, so the VRAM estimate counts float32.
             if progress_cb:
                 progress_cb("Upcasting Model A's diffusion model to float32...")
             upcast_to_float32(diffusion_a, skip=is_quantized_tensor)
+            if adapter_a is not None:
+                upcast_to_float32(adapter_a, skip=is_quantized_tensor)
             if progress_cb:
                 base_float32 = getattr(diffusion_a, "storage_dtype", None) == torch.float32
                 for note in fp32_notes(any(is_quantized(m) for m in diffusion_a.modules()), output_format, "Model A", PLAIN_FORMATS, base_float32):
@@ -1076,6 +1109,24 @@ def merge_checkpoints(
             block_index=block_layout.block_position if unet_weight_spec else None,
         )
 
+        merged_adapter, skipped_adapter = 0, []
+        if adapter_a is not None and mode.needs_b:
+            if progress_cb:
+                progress_cb("Merging LLM adapter...")
+            # Its own `blocks.<N>` are not the main stack's, so neither the
+            # cross-generation names nor the per-block rules apply. It merges at
+            # the base, like the embedders and the final layer.
+            merged_adapter, skipped_adapter = _merge_module_tree(
+                adapter_a, adapter_b, adapter_c, interp_method,
+                unet_weight_spec.effective_base if unet_weight_spec else multiplier,
+                beta=beta,
+                rand=merge_rand,
+                rank=rank,
+                c_is_a=c_is_a,
+                target_device=target_device,
+                progress_cb=(lambda i, t, n: progress_cb(f"Merging LLM adapter ({i}/{t}): {n}")) if progress_cb else None,
+            )
+
         if clip_a is not None and composition.merge_text_encoder:
             if progress_cb:
                 progress_cb("Merging text encoder...")
@@ -1085,6 +1136,7 @@ def merge_checkpoints(
                 rank=rank,
                 c_is_a=c_is_a,
                 target_device=target_device,
+                leave_out=adapter_name,
                 progress_cb=(lambda i, t, n: progress_cb(f"Merging CLIP ({i}/{t}): {n}")) if progress_cb else None,
             )
         else:
@@ -1115,6 +1167,7 @@ def merge_checkpoints(
         engine_b = engine_c = None
         diffusion_b = diffusion_c = None
         clip_b = clip_c = None
+        adapter_b = adapter_c = None
         vae_b = vae_c = None
         memory_management.soft_empty_cache()
         gc.collect()
@@ -1134,9 +1187,11 @@ def merge_checkpoints(
                 progress_cb=progress_cb,
             )
             merged_unet = max(merged_unet, counts["unet"])
+            merged_adapter = max(merged_adapter, counts["llm_adapter"])
             merged_clip = max(merged_clip, counts["clip"])
             merged_vae = max(merged_vae, counts["vae"])
             skipped_unet += missed["unet"]
+            skipped_adapter += missed["llm_adapter"]
             skipped_clip += missed["clip"]
             skipped_vae += missed["vae"]
             if from_blocks:
@@ -1321,6 +1376,7 @@ def merge_checkpoints(
         engine_a = engine_b = engine_c = None
         diffusion_a = diffusion_b = diffusion_c = None
         clip_a = clip_b = clip_c = None
+        adapter_a = adapter_b = adapter_c = None
         vae_a = vae_b = vae_c = None
         unet = clip = lora_sd = None
         custom_vae_tensors = len(custom_vae_sd) if is_custom_vae else 0
@@ -1358,6 +1414,7 @@ def merge_checkpoints(
                 rank=rank,
                 shares=share_entries,
                 share_infos=share_infos,
+                llm_adapter_merged=merged_adapter > 0,
             )
         )
 
@@ -1385,8 +1442,8 @@ def merge_checkpoints(
 
         return {
             "output": output_path,
-            "merged": {"unet": merged_unet, "clip": merged_clip, "vae": (custom_vae_tensors if is_custom_vae else merged_vae)},
-            "skipped": {"unet": skipped_unet, "clip": skipped_clip, "vae": skipped_vae},
+            "merged": {"unet": merged_unet, "llm_adapter": merged_adapter, "clip": merged_clip, "vae": (custom_vae_tensors if is_custom_vae else merged_vae)},
+            "skipped": {"unet": skipped_unet, "llm_adapter": skipped_adapter, "clip": skipped_clip, "vae": skipped_vae},
             "anima_remap": anima_remap_note,
             "output_format": output_format,
             "merge_precision": merge_precision,

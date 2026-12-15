@@ -1495,7 +1495,9 @@ def merge_handler(
             f"<b>Checkpoint saved to:</b> <code>{result['output']}</code><br>"
             f"<b>File size:</b> <span style='color: #10b981; font-weight: bold;'>{size_str}</span><br>"
             f"<b>Format:</b> <code>{result['output_format']}</code> (Mode: <code>{save_mode}</code>)<br>"
-            f"<b>Merged layers:</b> UNet: {result['merged']['unet']}, CLIP: {result['merged']['clip']}, VAE: {result['merged']['vae']}<br>"
+            f"<b>Merged layers:</b> UNet: {result['merged']['unet']}, "
+            + (f"LLM adapter: {result['merged']['llm_adapter']}, " if result["merged"].get("llm_adapter") else "")
+            + f"CLIP: {result['merged']['clip']}, VAE: {result['merged']['vae']}<br>"
             + components_desc
             + validation_desc
             + support
