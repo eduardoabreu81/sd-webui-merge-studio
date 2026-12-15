@@ -32,6 +32,8 @@ def merge_loose_parameters(
     skip_module: Callable[[nn.Module], bool] | None = None,
     target_device=None,
     rand=None,
+    rank: int | None = None,
+    c_is_a: bool = False,
 ) -> tuple[int, list[str]]:
     """Blends each loose parameter of A with its counterpart, in place.
 
@@ -73,6 +75,8 @@ def merge_loose_parameters(
                 other_c.data.float().to(device=dev) if other_c is not None and other_c.shape == param.shape else None,
                 xp=_torch(),
                 rand=rand,
+                rank=rank,
+                c_is_a=c_is_a,
             )
             if result is None:
                 skipped.append(label)

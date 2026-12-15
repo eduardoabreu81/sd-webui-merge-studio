@@ -60,6 +60,7 @@ from .precision_stats import dominant_float_dtype, match_dtype
 from .source_precision import apply_component_precision, round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
 from .merge_modes import (
     INTERP_NO_INTERPOLATION,
+    LOW_RANK_DEFAULT,
     MergeError,
     blend_tensors,
     delta_write,
@@ -129,6 +130,7 @@ def _build_metadata(
     seed: int = 0,
     merge_precision: str = "native",
     quantize_text_stage: bool = False,
+    rank: int = LOW_RANK_DEFAULT,
 ) -> dict:
     """Mirrors modules/extras.py::run_modelmerger's metadata handling, so
     merges produced here carry the same sd_merge_recipe/sd_merge_models
@@ -169,6 +171,11 @@ def _build_metadata(
         # Without this a DARE recipe cannot reproduce its own merge.
         if merge_mode(interp_method).needs_seed:
             merge_recipe["seed"] = seed
+        if merge_mode(interp_method).needs_rank:
+            merge_recipe["rank"] = rank
+        # Said outright, so an empty Model C does not read like a lost one.
+        if merge_mode(interp_method).optional_c and tertiary_info is None:
+            merge_recipe["c_is_a"] = True
         # Only when it differs from how every other merge runs.
         if merge_precision != "native":
             merge_recipe["merge_precision"] = merge_precision
@@ -460,6 +467,8 @@ def _merge_module_tree(
     weight_spec=None,
     block_index=None,
     rand=None,
+    rank: int | None = None,
+    c_is_a: bool = False,
 ) -> tuple[int, list[str]]:
     """translate_name: optional f(name_in_a) -> name_in_b_and_c, or None when
     the A-side module has no counterpart on the other side (used for
@@ -492,6 +501,10 @@ def _merge_module_tree(
     generator per merge, advanced in `named_modules()` order, so the same
     seed reproduces the same file.
 
+    rank / c_is_a: how many directions a low-rank mode keeps, and whether its
+    Model C was left empty. With no C there is no base to measure an inserted
+    block from either, so the delta rule falls back to A's stem.
+
     weight_spec / block_index: per-block weights. `weight_spec` is a parsed
     `elemental_weights.WeightSpec` whose base is already the multiplier, and
     `block_index` turns a module path into the layer number the rules were
@@ -501,6 +514,7 @@ def _merge_module_tree(
     if module_a is None:
         return 0, []
     mode = merge_mode(interp_method)
+    reads_c = mode.needs_c and not c_is_a
     per_block = (
         weight_spec if weight_spec is not None and block_index is not None else None
     )
@@ -536,7 +550,7 @@ def _merge_module_tree(
         if lookup is None and extend_name is not None and extend_ratio > 0.0:
             lookup = extend_name(name)
             effective_multiplier = extend_ratio
-            if extend_rule == anima_remap.EXTEND_RULE_DELTA and mode.delta_from_c:
+            if extend_rule == anima_remap.EXTEND_RULE_DELTA and mode.delta_from_c and reads_c:
                 delta_from_c = True
             elif extend_rule == anima_remap.EXTEND_RULE_DELTA:
                 kept = kept_name(name) if kept_name is not None else None
@@ -579,7 +593,7 @@ def _merge_module_tree(
             w_b = w_b.to(device=dev)
 
         w_c = None
-        if mode.needs_c and delta_kept is None:
+        if reads_c and delta_kept is None:
             m_c = named_c.get(lookup)
             w_c = weight_as_float(m_c) if m_c is not None else None
             if w_c is None or w_c.shape != w_a.shape:
@@ -598,7 +612,7 @@ def _merge_module_tree(
         else:
             merged = blend_tensors(
                 interp_method, effective_multiplier, beta, w_a, w_b, w_c,
-                xp=torch, rand=rand,
+                xp=torch, rand=rand, rank=rank, c_is_a=c_is_a,
             )
         del w_c
 
@@ -618,7 +632,7 @@ def _merge_module_tree(
                     b_b_f = b_b_f.to(device=dev)
 
                 b_c_f = None
-                if mode.needs_c and delta_kept is None:
+                if reads_c and delta_kept is None:
                     m_c = named_c.get(lookup)
                     b_c = getattr(m_c, "bias", None) if m_c is not None else None
                     if b_c is not None and b_c.shape == b_a.shape:
@@ -640,7 +654,7 @@ def _merge_module_tree(
                 else:
                     new_bias = blend_tensors(
                         interp_method, effective_multiplier, beta, b_a, b_b_f, b_c_f,
-                        xp=torch, rand=rand,
+                        xp=torch, rand=rand, rank=rank, c_is_a=c_is_a,
                     )
                 del b_c_f
                 if new_bias is not None:
@@ -663,6 +677,8 @@ def _merge_module_tree(
             skip_module=lambda m: is_quantized(m) or getattr(m, "quant_format", None) is not None,
             target_device=target_device,
             rand=rand,
+            rank=rank,
+            c_is_a=c_is_a,
         )
         merged_count += loose_merged
         skipped.extend(loose_skipped)
@@ -739,6 +755,7 @@ def merge_checkpoints(
     seed: int = 0,
     merge_precision: str = "native",
     quantize_text_stage: bool = False,
+    rank: int = LOW_RANK_DEFAULT,
 ) -> dict:
     """merge_precision: "native" keeps Model A's precision and Forge's LoRA
     math (float16 on most GPUs); "fp32" upcasts Model A's diffusion model,
@@ -755,8 +772,11 @@ def merge_checkpoints(
     mode = merge_mode(interp_method)
     if mode.needs_b and not secondary_name:
         raise MergeError(f"{mode.label} requires a Secondary Model (B).")
-    if mode.needs_c and not tertiary_name:
+    c_is_a = mode.optional_c and not tertiary_name
+    if mode.needs_c and not tertiary_name and not c_is_a:
         raise MergeError(f"{mode.label} requires a Tertiary Model (C).")
+    if mode.needs_rank and rank < 1:
+        raise MergeError(f"{mode.label} needs a rank of at least 1.")
     # A field the mode hides keeps its value, and loading that model costs its
     # whole size in RAM for nothing.
     if not mode.needs_b:
@@ -950,6 +970,8 @@ def merge_checkpoints(
             kept_name=unet_kept,
             extend_rule=anima_extend_rule,
             rand=merge_rand,
+            rank=rank,
+            c_is_a=c_is_a,
             weight_spec=unet_weight_spec,
             block_index=anima_remap.main_block_index if unet_weight_spec else None,
         )
@@ -960,6 +982,8 @@ def merge_checkpoints(
             merged_clip, skipped_clip = _merge_module_tree(
                 clip_a, clip_b, clip_c, interp_method, multiplier, beta=beta,
                 rand=merge_rand,
+                rank=rank,
+                c_is_a=c_is_a,
                 target_device=target_device,
                 progress_cb=(lambda i, t, n: progress_cb(f"Merging CLIP ({i}/{t}): {n}")) if progress_cb else None,
             )
@@ -979,6 +1003,8 @@ def merge_checkpoints(
             merged_vae, skipped_vae = _merge_module_tree(
                 vae_a, vae_b, vae_c, interp_method, multiplier, beta=beta,
                 rand=merge_rand,
+                rank=rank,
+                c_is_a=c_is_a,
                 target_device=target_device,
                 progress_cb=(lambda i, t, n: progress_cb(f"Merging VAE ({i}/{t}): {n}")) if progress_cb else None,
             )
@@ -1206,6 +1232,7 @@ def merge_checkpoints(
                 seed=seed,
                 merge_precision=merge_precision,
                 quantize_text_stage=quantize_text_stage,
+                rank=rank,
             )
         )
 

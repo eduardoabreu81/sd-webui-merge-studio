@@ -1216,6 +1216,35 @@ def _describe_merge_math(raw_method: str, recipe: dict[str, Any]) -> tuple[str, 
             "changes.</span>"
         ) + _ratios("α", "β") + _seed()
 
+    if key == "trim_difference":
+        return "Trim Difference", _line(
+            "<b>Formula:</b> <code style='color: #f97316;'>A + &alpha; &times; largest(1 &minus; &beta;)"
+            "(B &minus; A)</code> "
+            "<span style='color:#9ca3af;'>&mdash; only the biggest changes were added; &beta; is the "
+            "share of the smallest ones left out of each layer.</span>"
+        ) + _ratios("α", "β")
+
+    if key == "low_rank_difference":
+        base = "A" if recipe.get("c_is_a") else "C"
+        rank = recipe.get("rank")
+        return "Low-Rank Difference", _line(
+            f"<b>Formula:</b> <code style='color: #f97316;'>A + &alpha; &times; rank(B &minus; {base})</code> "
+            "<span style='color:#9ca3af;'>&mdash; the difference was reduced to the strongest "
+            "directions of each layer before it was added.</span>"
+        ) + _ratios("α") + (
+            _line(f"<b>Rank:</b> <code style='color:#f97316;'>{_esc(rank)}</code>") if rank is not None else ""
+        )
+
+    if key in ("cosine_a", "cosine_b"):
+        kept = key == "cosine_a"
+        return ("Cosine Sum (keeps A's structure)" if kept else "Cosine Sum (takes B's structure)"), _line(
+            "<b>Formula:</b> <code style='color: #f97316;'>A &times; (1 &minus; t) + B &times; t, "
+            "t set per row by how alike A and B are</code> "
+            "<span style='color:#9ca3af;'>&mdash; where the two differ most, "
+            + ("A was kept" if kept else "B took over")
+            + "; where they are most alike, the plain &alpha; applied.</span>"
+        ) + _ratios("α")
+
     if "save_components" in key:
         # Which components, from the field the ratio would otherwise occupy.
         # Every one of the thirteen of these in the reference library saved

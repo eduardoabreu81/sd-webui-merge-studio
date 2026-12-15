@@ -516,6 +516,8 @@ class _Routes:
                     "needs_beta": m.needs_beta,
                     "beta_label": m.beta_label,
                     "needs_seed": m.needs_seed,
+                    "needs_rank": m.needs_rank,
+                    "optional_c": m.optional_c,
                 }
                 for m in merge_modes.MERGE_MODES
             ],
@@ -692,7 +694,7 @@ class _Routes:
         tertiary = params.get("tertiary") or None
         if mode.needs_b:
             self._checkpoint(secondary, "secondary")
-        if mode.needs_c:
+        if mode.needs_c and (tertiary or not mode.optional_c):
             self._checkpoint(tertiary, "tertiary")
 
         save_mode = pick_choice(params.get("save_mode"), choices["save_mode"], "save_mode", "unet_only")
@@ -745,6 +747,7 @@ class _Routes:
             beta=as_float(params.get("beta"), "beta", 0.5),
             block_weights=str(params.get("block_weights") or ""),
             seed=as_int(params.get("seed"), "seed"),
+            rank=as_int(params.get("rank"), "rank", merge_modes.LOW_RANK_DEFAULT),
             merge_precision=pick_choice(params.get("merge_precision"), choices["merge_precision"], "merge_precision", "native"),
             quantize_text_stage=as_bool(params.get("quantize_text_stage"), False),
         )
@@ -1068,7 +1071,7 @@ class _Routes:
 #: back to a default without anyone noticing.
 _FIELDS = {
     "merge": {
-        "recipe", "primary", "secondary", "tertiary", "mode", "multiplier", "beta", "seed",
+        "recipe", "primary", "secondary", "tertiary", "mode", "multiplier", "beta", "seed", "rank",
         "block_weights", "anima_extend_ratio", "anima_extend_rule", "save_mode", "device",
         "output_name", "overwrite", "discard", "format", "clip_format", "vae_format",
         "save_metadata", "config_source", "add_merge_recipe", "bake_vae", "merge_precision",
@@ -1094,7 +1097,7 @@ _RECIPE_TO_API = {
     "clip_format": "clip_format", "vae_format": "vae_format", "save_metadata": "save_metadata",
     "config_source": "config_source", "add_merge_recipe": "add_merge_recipe",
     "bake_vae": "bake_vae", "merge_precision": "merge_precision",
-    "quantize_text_stage": "quantize_text_stage",
+    "quantize_text_stage": "quantize_text_stage", "rank": "rank",
 }
 
 

@@ -587,7 +587,7 @@ RECIPE_FIELDS = (
     "save_mode", "device", "output_name", "discard",
     "format", "clip_format", "vae_format",
     "save_metadata", "config_source", "add_merge_recipe", "bake_vae",
-    "anima_extend_rule", "merge_precision", "quantize_text_stage",
+    "anima_extend_rule", "merge_precision", "quantize_text_stage", "rank",
 )
 
 
@@ -800,9 +800,10 @@ def load_recipe_handler(recipe_name: str):
         + [gr.update()]
         + [gr.update() for _ in range(MAX_LORAS)]
         # secondary_col, tertiary_col, merge_beta, merge_seed,
-        # merge_mode_html, block_weights_accordion, merge_block_profile. The
-        # status HTML is appended by the caller, so it is not counted here.
-        + [gr.update() for _ in range(7)]
+        # merge_rank, merge_mode_html, block_weights_accordion,
+        # merge_block_profile. The status HTML is appended by the caller, so it
+        # is not counted here.
+        + [gr.update() for _ in range(8)]
     )
     try:
         with open(_recipe_path(recipe_name), "r", encoding="utf-8") as f:
@@ -892,6 +893,7 @@ def load_recipe_handler(recipe_name: str):
                 gr.update(visible=mode.needs_c),
                 gr.update(visible=mode.needs_beta),
                 gr.update(visible=mode.needs_seed),
+                gr.update(visible=mode.needs_rank),
                 gr.update(value=merge_modes.merge_mode_panel(mode.key)),
                 block_weights_visibility(
                     settings.get("primary", ""), settings.get("interp", "")
@@ -931,6 +933,7 @@ def merge_update_method(value: str):
         gr.update(visible=mode.needs_beta,
                   label=mode.beta_label or "Beta (β)"),      # beta
         gr.update(visible=mode.needs_seed),                  # seed
+        gr.update(visible=mode.needs_rank),                  # rank
         gr.update(value=merge_modes.merge_mode_panel(method)),           # the panel
         gr.update(choices=config_choices, value=config_choices),
     ]
@@ -1156,6 +1159,7 @@ def merge_handler(
     multiplier: float,
     beta: float = 0.0,
     seed: int = 0,
+    rank: int = merge_modes.LOW_RANK_DEFAULT,
     block_weights: str = "",
     anima_extend_ratio: float = 0.0,
     anima_extend_rule_label: str = ANIMA_EXTEND_RULE_CHOICES[0][0],
@@ -1285,6 +1289,7 @@ def merge_handler(
             seed=int(seed or 0),
             merge_precision=merge_precision,
             quantize_text_stage=bool(quantize_text_stage),
+            rank=int(rank or merge_modes.LOW_RANK_DEFAULT),
         )
 
         sd_models.list_models()
@@ -1795,6 +1800,11 @@ def create_merge_studio_tab():
                     with gr.Column(visible=False) as tertiary_col:
                         merge_tertiary = gr.Dropdown(label="Tertiary Model (C)", choices=sorted(sd_models.checkpoint_tiles()))
                         tertiary_badge = gr.HTML("")
+                        # Some modes work with or without Model C, and a
+                        # dropdown cannot go back to empty by itself.
+                        gr.Button("Clear Model C", size="sm").click(
+                            fn=lambda: None, outputs=[merge_tertiary], queue=False, show_progress=False,
+                        )
                     def refresh_models_and_cache():
                         _checkpoint_info_cache.clear()
                         sd_models.list_models()
@@ -1860,6 +1870,14 @@ def create_merge_studio_tab():
                         value=0,
                         precision=0,
                         label="Seed — change it to draw a different subset",
+                        visible=False,
+                    )
+                    merge_rank = gr.Slider(
+                        minimum=4,
+                        maximum=512,
+                        value=merge_modes.LOW_RANK_DEFAULT,
+                        step=4,
+                        label="Rank — directions kept per layer",
                         visible=False,
                     )
 
@@ -2229,7 +2247,7 @@ def create_merge_studio_tab():
                     inputs=[merge_interp],
                     outputs=[
                         merge_multiplier, secondary_col, tertiary_col,
-                        merge_beta, merge_seed, merge_mode_html, merge_config_source,
+                        merge_beta, merge_seed, merge_rank, merge_mode_html, merge_config_source,
                     ],
                     show_progress=False,
                     queue=False,
@@ -2274,7 +2292,7 @@ def create_merge_studio_tab():
                     merge_save_mode, merge_device, merge_output_name, merge_discard,
                     merge_format, merge_clip_format, merge_vae_format,
                     merge_save_metadata, merge_config_source, merge_add_recipe, merge_bake_vae,
-                    anima_extend_rule, merge_precision, merge_text_stage,
+                    anima_extend_rule, merge_precision, merge_text_stage, merge_rank,
                 ]
                 recipe_dds = [dd for dd, _ in merge_lora_rows]
                 recipe_sts = [st for _, st in merge_lora_rows]
@@ -2292,7 +2310,7 @@ def create_merge_studio_tab():
                         recipe_scalars + recipe_dds + recipe_sts
                         + [lora_count_state] + merge_lora_row_layouts
                         + [
-                            secondary_col, tertiary_col, merge_beta, merge_seed,
+                            secondary_col, tertiary_col, merge_beta, merge_seed, merge_rank,
                             merge_mode_html, block_weights_accordion,
                             merge_block_profile, recipe_status,
                             recipe_review_state, recipe_review_ack,
@@ -2382,6 +2400,7 @@ def create_merge_studio_tab():
                         merge_multiplier,
                         merge_beta,
                         merge_seed,
+                        merge_rank,
                         merge_block_weights,
                         anima_extend_ratio,
                         anima_extend_rule,
@@ -2768,6 +2787,7 @@ def create_merge_studio_tab():
             merge_bake_vae,
             merge_precision,
             merge_text_stage,
+            merge_rank,
             inspector_checkpoint,
             merge_save_metadata,
             merge_config_source,

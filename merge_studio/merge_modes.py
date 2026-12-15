@@ -30,6 +30,20 @@ INTERP_ADD_DIFFERENCE = "add_difference"
 INTERP_SUM_TWICE = "sum_twice"
 INTERP_SIMILARITY_ADD_DIFFERENCE = "similarity_add_difference"
 INTERP_DARE = "dare"
+INTERP_TRIM_DIFFERENCE = "trim_difference"
+INTERP_LOW_RANK_DIFFERENCE = "low_rank_difference"
+INTERP_COSINE_A = "cosine_a"
+INTERP_COSINE_B = "cosine_b"
+
+#: Directions per layer Low-Rank Difference keeps unless told otherwise.
+LOW_RANK_DEFAULT = 64
+
+# The randomized SVD samples more directions than it keeps and sharpens them a
+# few times. Measured on real Anima layers against the exact SVD (2026-12-15):
+# with these it leaves at most 0.13% more behind, for about 0.1 s per layer on
+# a GPU; with 16 and 2 it was up to 1.8%, for nearly the same time.
+_LOW_RANK_OVERSAMPLE = 32
+_LOW_RANK_POWER_ITERATIONS = 4
 
 
 @dataclass(frozen=True)
@@ -58,6 +72,11 @@ class MergeMode:
     #: repeated makes the recipe a lie, so the modes that do get a seed and
     #: record it.
     needs_seed: bool = False
+    #: Whether the mode reduces a difference to its strongest directions, and
+    #: so has a rank.
+    needs_rank: bool = False
+    #: Whether Model C may be left empty, in which case B is measured from A.
+    optional_c: bool = False
     #: Whether the Delta rule for Anima's inserted blocks measures Model B from
     #: Model C rather than from A's merged stem. True for the modes whose
     #: formula subtracts C: there C is the base B was trained from, and
@@ -145,6 +164,65 @@ MERGE_MODES: tuple[MergeMode, ...] = (
         beta_label="Drop rate (β) — share of the difference thrown away",
         needs_seed=True,
     ),
+    MergeMode(
+        key=INTERP_TRIM_DIFFERENCE,
+        label="Trim Difference",
+        formula="A + α · largest(1 - β)(B - A)",
+        description=(
+            "Adds only the biggest changes between B and A and leaves the "
+            "small ones out. β is the share left out of each layer: at 0.9 "
+            "only the largest tenth arrives, at 0 it is a Weighted Sum. "
+            "Nothing is random, so the same settings give the same file."
+        ),
+        needs_b=True,
+        needs_c=False,
+        needs_beta=True,
+        beta_label="Trim (β) — share of the smallest changes left out",
+    ),
+    MergeMode(
+        key=INTERP_LOW_RANK_DIFFERENCE,
+        label="Low-Rank Difference",
+        formula="A + α · rank_r(B - C)",
+        description=(
+            "Add Difference reduced to the strongest directions of each "
+            "layer: the main moves of the finetune arrive, small scattered "
+            "changes stay out. Lower ranks keep less. Biases and norms are "
+            "added whole. Leave Model C empty to measure B from A itself."
+        ),
+        needs_b=True,
+        needs_c=True,
+        needs_beta=False,
+        needs_rank=True,
+        optional_c=True,
+        delta_from_c=True,
+    ),
+    MergeMode(
+        key=INTERP_COSINE_A,
+        label="Cosine Sum (keeps A's structure)",
+        formula="(1 - t)A + tB,  t = α · s,  s = how alike A and B are",
+        description=(
+            "A Weighted Sum that protects Model A. Each row of a layer is "
+            "compared between the two models: where they are most alike B "
+            "enters with the full α, and where they differ most A stays as "
+            "it is."
+        ),
+        needs_b=True,
+        needs_c=False,
+        needs_beta=False,
+    ),
+    MergeMode(
+        key=INTERP_COSINE_B,
+        label="Cosine Sum (takes B's structure)",
+        formula="(1 - t)A + tB,  t = 1 - (1 - α) · s,  s = how alike A and B are",
+        description=(
+            "The mirror image: where the two models differ most, Model B "
+            "replaces A completely, and where they are most alike the plain "
+            "α applies. Even at α = 0 the rows that differ most come from B."
+        ),
+        needs_b=True,
+        needs_c=False,
+        needs_beta=False,
+    ),
 )
 
 MERGE_MODES_BY_KEY: dict[str, MergeMode] = {mode.key: mode for mode in MERGE_MODES}
@@ -223,6 +301,93 @@ def _keep_mask(tensor, drop_rate: float, xp, rand=None):
     return cast(tensor.dtype) if cast is not None else mask.astype(tensor.dtype)
 
 
+def _largest_mask(delta, drop_share: float, xp):
+    """1 for the changes of largest magnitude, 0 for the `drop_share` smallest.
+
+    Ties with the threshold are dropped, so a layer that is mostly unchanged
+    does not let its zeros through as changes.
+    """
+    size = xp.abs(delta)
+    flat = size.reshape(-1)
+    drop = int(drop_share * flat.shape[0])
+    if drop < 1:
+        return xp.ones_like(delta)
+    if hasattr(flat, "kthvalue"):  # torch
+        threshold = flat.kthvalue(drop).values
+    else:
+        threshold = xp.partition(flat, drop - 1)[drop - 1]
+    mask = size > threshold
+    cast = getattr(mask, "to", None)
+    return cast(delta.dtype) if cast is not None else mask.astype(delta.dtype)
+
+
+def low_rank(delta, rank: int, xp=None):
+    """`delta` reduced to its `rank` strongest directions.
+
+    A randomized truncated SVD (Halko, Martinsson and Tropp, 2011): an exact
+    one takes up to tens of seconds per layer on a CPU, for hundreds of layers.
+    The random sample is redrawn from the same seed for every tensor, and
+    always on the CPU, so the result depends neither on the order layers are
+    visited in nor on the device.
+
+    A convolution is reduced as the matrix of its output channels, the way a
+    LoRA stores one. Vectors, and layers no wider than the rank, come back
+    whole.
+    """
+    xp = xp or _array_module()
+    shape = tuple(delta.shape)
+    if len(shape) < 2:
+        return delta
+    matrix = delta.reshape(shape[0], -1)
+    rows, cols = matrix.shape
+    rank = max(1, int(rank))
+    if rank >= min(rows, cols) or not bool((matrix != 0).any()):
+        return delta
+
+    width = min(rank + _LOW_RANK_OVERSAMPLE, rows, cols)
+    if hasattr(xp, "Generator"):  # torch
+        sample = xp.randn(cols, width, generator=xp.Generator().manual_seed(0), dtype=xp.float32)
+        sample = sample.to(device=matrix.device, dtype=matrix.dtype)
+    else:
+        sample = xp.random.default_rng(0).standard_normal((cols, width)).astype(matrix.dtype)
+
+    basis, _ = xp.linalg.qr(matrix @ sample)
+    for _ in range(_LOW_RANK_POWER_ITERATIONS):
+        # Orthonormal again at every step, or float32 loses the weaker ones.
+        side, _ = xp.linalg.qr(matrix.T @ basis)
+        basis, _ = xp.linalg.qr(matrix @ side)
+    u, s, vh = xp.linalg.svd(basis.T @ matrix, full_matrices=False)
+    return (((basis @ u[:, :rank]) * s[:rank]) @ vh[:rank]).reshape(shape)
+
+
+def row_agreement(w_a, w_b, xp=None):
+    """How alike each output row of A and B is, from 0 to 1 within the tensor.
+
+    1 for the rows that point the same way, 0 for those that differ most, and
+    None for a tensor without rows to compare.
+
+    Relative to the tensor because two finetunes of one base have a cosine
+    near 1 almost everywhere: what tells rows apart is their order, not the
+    number. The scale runs from the 1st to the 99th percentile instead of
+    from the extremes. Measured on Anima and MOSS-Image pairs (2026-12-15), a
+    single odd row otherwise pushed nearly all the others close to 1, which
+    turns both modes into a Weighted Sum.
+    """
+    xp = xp or _array_module()
+    if len(tuple(w_a.shape)) < 2 or w_a.shape[0] < 2:
+        return None
+    a = w_a.reshape(w_a.shape[0], -1)
+    b = w_b.reshape(w_b.shape[0], -1)
+    length = ((a * a).sum(1) * (b * b).sum(1)) ** 0.5
+    # An empty row brings no direction to disagree with.
+    empty = length == 0
+    cosine = xp.where(empty, xp.ones_like(length), (a * b).sum(1) / (length + empty))
+    low, high = xp.quantile(cosine, 0.01), xp.quantile(cosine, 0.99)
+    if float(high - low) <= 0.0:
+        return xp.ones_like(cosine)
+    return xp.clip((cosine - low) / (high - low), 0.0, 1.0)
+
+
 def delta_write(w_a, w_b, w_kept, ratio: float):
     """The Delta Mix write rule for one tensor: `insert += r * (donor - kept)`.
 
@@ -267,6 +432,8 @@ def blend_tensors(
     *,
     xp=None,
     rand=None,
+    rank=None,
+    c_is_a: bool = False,
 ):
     """One tensor's worth of merge math, for every mode.
 
@@ -278,6 +445,10 @@ def blend_tensors(
     `rand` is a seeded `rand_like` from `make_seeded_rand`, for the modes that
     draw random numbers. Without one they use the module's global stream and
     the merge is different every run.
+
+    `rank` is for the modes with `needs_rank`. `c_is_a` says Model C was left
+    empty on purpose, which only an `optional_c` mode accepts: B is measured
+    from A. Told apart from a module that C happens to lack, which is skipped.
 
     `xp` is the array module -- torch inside Forge, numpy in a test. The same
     parameterisation `lora_extract.svd_factors` uses, and for the same reason:
@@ -300,10 +471,16 @@ def blend_tensors(
       *keeps* with probability `p` -- and then rescales by `1 / (1 - p)`
       anyway. That is only unbiased at `p = 0.5`. This follows the paper, so
       beta is the drop rate and beta = 0 is a plain Add Difference against A.
+    * Trim Difference, Low-Rank Difference and the two Cosine Sums -- proposed
+      by Omega-prixel, from their adapted version of this extension (MIT,
+      issue #1), and rewritten here. The cosine pair was inspired by
+      SuperMerger's modes of that name.
     """
     mode = merge_mode(interp_method)
     if mode.needs_c and w_c is None:
-        return None
+        if not (mode.optional_c and c_is_a):
+            return None
+        w_c = w_a
 
     if interp_method == INTERP_WEIGHTED_SUM:
         return _lerp(w_a, w_b, alpha)
@@ -351,6 +528,22 @@ def blend_tensors(
         keep = _keep_mask(delta, beta, xp, rand)
         return w_a + alpha * (keep * delta) / (1 - beta)
 
+    if interp_method == INTERP_TRIM_DIFFERENCE:
+        xp = xp or _array_module()
+        delta = w_b - w_a
+        return w_a + alpha * (_largest_mask(delta, beta, xp) * delta)
+
+    if interp_method == INTERP_LOW_RANK_DIFFERENCE:
+        return w_a + alpha * low_rank(w_b - w_c, LOW_RANK_DEFAULT if rank is None else rank, xp)
+
+    if interp_method in (INTERP_COSINE_A, INTERP_COSINE_B):
+        alike = row_agreement(w_a, w_b, xp)
+        if alike is None:
+            return _lerp(w_a, w_b, alpha)
+        share = alpha * alike if interp_method == INTERP_COSINE_A else 1 - (1 - alpha) * alike
+        share = share.reshape((-1,) + (1,) * (len(tuple(w_a.shape)) - 1))
+        return w_a + share * (w_b - w_a)
+
     raise MergeError(f"No merge math for interpolation method: {interp_method}")
 
 
@@ -358,7 +551,7 @@ def blend_tensors(
 def _array_module():
     """torch when it is importable, numpy otherwise.
 
-    Only the two modes that need real array operations reach for it, and the
+    Only the modes that need real array operations reach for it, and the
     callers inside Forge pass `xp` themselves -- this is the fallback that
     lets the same formulas run on this side.
     """
@@ -393,8 +586,10 @@ def merge_mode_panel(method: str) -> str:
     if mode.needs_b:
         models += ", B"
     if mode.needs_c:
-        models += ", C"
+        models += ", C (optional)" if mode.optional_c else ", C"
     ratios = "α and β" if mode.needs_beta else ("α" if mode.needs_b else "none")
+    if mode.needs_rank:
+        ratios += " and rank"
 
     def badge(text: str) -> str:
         return (
