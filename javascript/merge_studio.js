@@ -137,3 +137,11 @@ function mergeStudioExtractProgress() {
 function mergeStudioLoraMergeProgress() {
     return _checkpointDoctorSubmit("merge_studio_lora_merge_panel", arguments);
 }
+
+// Deleting cannot be undone, so it is asked about. No name at all tells the
+// handler to do nothing.
+function mergeStudioConfirmDiscard(path) {
+    if (!path) return null;
+    const name = path.split(/[\\/]/).pop();
+    return confirm(`Delete ${name}? This cannot be undone.`) ? path : null;
+}

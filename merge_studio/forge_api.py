@@ -418,6 +418,18 @@ class _Routes:
         def merge(body: dict = Body(...)):
             return guarded(r.submit_merge)(body)
 
+        @router.get("/test-merges")
+        def test_merges():
+            return {"test_merges": r.test_merges()}
+
+        @router.post("/test-merges/keep")
+        def keep_test_merge(body: dict = Body(...)):
+            return guarded(r.settle_test_merge)(body, True)
+
+        @router.post("/test-merges/discard")
+        def discard_test_merge(body: dict = Body(...)):
+            return guarded(r.settle_test_merge)(body, False)
+
         @router.post("/bake")
         def bake(body: dict = Body(...)):
             return guarded(r.submit_bake)(body)
@@ -673,7 +685,7 @@ class _Routes:
         return out
 
     def submit_merge(self, body):
-        from merge_studio import anima_remap, checkpoint_merge, merge_modes
+        from merge_studio import anima_remap, checkpoint_merge, merge_modes, trial_merges
 
         reject_unknown(body, _FIELDS["merge"], "merge")
         params = dict(body)
@@ -699,7 +711,13 @@ class _Routes:
 
         save_mode = pick_choice(params.get("save_mode"), choices["save_mode"], "save_mode", "unet_only")
         output_name = safetensors_name(params.get("output_name"))
-        output_path = self._free(os.path.join(self.sd_models.model_path, output_name), as_bool(params.get("overwrite"), False))
+        test_first = as_bool(params.get("test"), False)
+        # A test merge never takes the place of an existing file, so there is
+        # nothing for `overwrite` to allow.
+        final_path = self._free(
+            os.path.join(self.sd_models.model_path, output_name),
+            as_bool(params.get("overwrite"), False) and not test_first,
+        )
 
         library = self._loras() if params.get("loras") else {}
         loras, picked = [], []
@@ -754,19 +772,44 @@ class _Routes:
         multiplier = as_float(params.get("multiplier"), "multiplier", 0.5)
 
         def run(job):
+            output_path = trial_merges.trial_path(final_path) if test_first else final_path
             result = checkpoint_merge.merge_checkpoints(
                 primary, secondary if mode.needs_b else None, tertiary if mode.needs_c else None,
                 mode_key, multiplier, output_path,
                 progress_cb=self._progress(job, "merge"),
                 **kwargs,
             )
+            if test_first:
+                trial_merges.trials.add(output_path, final_path)
             self.sd_models.list_models()
-            return _merge_summary(result)
+            return {**_merge_summary(result), "test": test_first}
 
         echo = {k: v for k, v in params.items() if k != "overwrite"}
         echo.update(mode=mode_key, output_name=output_name)
         job = self.jobs.submit("merge", echo, run, cancellable=True)
         return self._accepted(job, warnings)
+
+    def test_merges(self):
+        from merge_studio import trial_merges
+
+        return [{"name": t["name"], "final_name": t["final_name"], "size_bytes": t["size"]} for t in trial_merges.trials.pending()]
+
+    def settle_test_merge(self, body, keep):
+        """Keep renames the file and discard deletes it, at once: neither is a
+        job. Only files a test merge wrote can be named here."""
+        from merge_studio import trial_merges
+
+        reject_unknown(body, {"name"}, "test-merges")
+        name = str(body.get("name") or "")
+        if not name:
+            raise ApiError(400, "'name' is required. See GET /test-merges.")
+        if name not in {t["name"] for t in trial_merges.trials.pending()}:
+            raise ApiError(404, f"No test merge called '{name}' is waiting.")
+        try:
+            path = self.ui.settle_trial(name, keep)
+        except trial_merges.TrialError as e:
+            raise ApiError(409, str(e))
+        return {"kept": path} if keep else {"discarded": path}
 
     def _component_selections(self, primary, save_mode, requested):
         from merge_studio import component_ui
@@ -1075,7 +1118,7 @@ _FIELDS = {
         "block_weights", "anima_extend_ratio", "anima_extend_rule", "save_mode", "device",
         "output_name", "overwrite", "discard", "format", "clip_format", "vae_format",
         "save_metadata", "config_source", "add_merge_recipe", "bake_vae", "merge_precision",
-        "quantize_text_stage", "loras", "components",
+        "quantize_text_stage", "loras", "components", "test",
     },
     "bake": {
         "checkpoint", "loras", "output_name", "overwrite", "format", "clip_format", "vae_format",

@@ -32,6 +32,7 @@ from merge_studio import (  # noqa: E402
     merge_modes,
     quant_repair,
     recipe_check,
+    trial_merges,
 )
 from merge_studio.architecture_guess import guess_architecture  # noqa: E402
 from merge_studio.cancellation import Cancelled, cancellable  # noqa: E402
@@ -1166,6 +1167,7 @@ def merge_handler(
     save_mode_label: str = SAVE_MODE_CHOICES[0][0],
     device_label: str = DEVICE_CHOICES[0][0],
     output_filename: str = "",
+    test_first: bool = False,
     discard_regex: str = "",
     format_label: str = "same",
     clip_format_label: str = "same",
@@ -1257,6 +1259,11 @@ def merge_handler(
         if not output_filename.endswith(".safetensors"):
             output_filename += ".safetensors"
         output_path = os.path.join(sd_models.model_path, output_filename)
+        final_path = output_path
+        if test_first:
+            if os.path.exists(final_path):
+                raise ValueError(f"{os.path.basename(final_path)} already exists; pick another name to keep the test merge under.")
+            output_path = trial_merges.trial_path(final_path)
 
         progress_cb = _make_progress_cb("merge")
 
@@ -1292,6 +1299,8 @@ def merge_handler(
             rank=int(rank or merge_modes.LOW_RANK_DEFAULT),
         )
 
+        if test_first:
+            trial_merges.trials.add(output_path, final_path)
         sd_models.list_models()
 
         # An AIO is announced as finished only once it has reopened on its own.
@@ -1363,7 +1372,7 @@ def merge_handler(
             if remap
             else ""
         )
-        html = (
+        report = (
             f"<div style='margin-top: 10px; line-height: 1.6; font-size: 14px;'>"
             f"<b>Checkpoint saved to:</b> <code>{result['output']}</code><br>"
             f"<b>File size:</b> <span style='color: #10b981; font-weight: bold;'>{size_str}</span><br>"
@@ -1377,20 +1386,26 @@ def merge_handler(
             + (f"<b>Baked LoRAs:</b> {loras_desc}<br>" if loras_desc else "")
             + f"</div>"
         )
+        if test_first:
+            report += (
+                "<div style='color:#fcd34d; margin-top: 6px;'><b>This is a test merge.</b> Refresh the checkpoint "
+                f"list at the top of the page, generate with <code>{html.escape(os.path.basename(output_path))}</code>, "
+                "then come back here to keep or discard it.</div>"
+            )
         llm_adapter_hits = [a["name"] for a in result.get("loras", []) if a.get("llm_adapter_warning")]
         if llm_adapter_hits:
             gr.Warning(f"LoRA(s) with LLM adapter weights baked in: {', '.join(llm_adapter_hits)}. Anima's own training guidance says never to train these alongside a LoRA.", duration=10)
-            html += f"<div style='color:orange; margin-top: 6px;'>Warning: {', '.join(llm_adapter_hits)} contains LLM adapter weights — not recommended by Anima's own training guidance.</div>"
+            report += f"<div style='color:orange; margin-top: 6px;'>Warning: {', '.join(llm_adapter_hits)} contains LLM adapter weights — not recommended by Anima's own training guidance.</div>"
         if skipped_total:
             if remap and not remap.get("extend_ratio"):
-                html += (
+                report += (
                     f"<div style='color:#6b7280; margin-top: 6px;'>{skipped_total} layer(s) kept from Model A "
                     f"(the {remap['inserted_blocks']} blocks Anima's expansion inserted have no counterpart in a "
                     f"{remap['from_blocks']}-block model). This is expected.</div>"
                 )
             else:
-                html += f"<div style='color:orange; margin-top: 6px;'>Warning: {skipped_total} layer(s) skipped (missing or incompatible between models).</div>"
-        return gr.update(choices=sorted(sd_models.checkpoint_tiles())), html
+                report += f"<div style='color:orange; margin-top: 6px;'>Warning: {skipped_total} layer(s) skipped (missing or incompatible between models).</div>"
+        return gr.update(choices=sorted(sd_models.checkpoint_tiles())), report
     except Cancelled:
         return _cancelled_result("Merge")
     except checkpoint_merge.MergeError as e:
@@ -1399,6 +1414,61 @@ def merge_handler(
     except Exception as e:
         gr.Warning("Failed to merge checkpoints.", duration=5)
         return gr.update(), _err_html(e)
+
+
+# --- Test merges ----------------------------------------------------------
+
+
+def trial_panel():
+    """Updates for the test-merge panel: shown only while one is waiting."""
+    pending = trial_merges.trials.pending()
+    choices = [(f"{t['name']} - {_format_size(t['path'])}", t["path"]) for t in pending]
+    return gr.update(visible=bool(pending)), gr.update(choices=choices, value=choices[0][1] if choices else None)
+
+
+def settle_trial(path: str, keep: bool) -> str:
+    """Keep or discard one test merge, and say what happened.
+
+    Takes the lock generations and merges run under: the file may be the one
+    being generated with, and letting go of it means unloading the model.
+    """
+    if not call_queue.queue_lock.acquire(blocking=False):
+        raise trial_merges.TrialError("Forge is busy. Try again when the current generation or merge ends.")
+    try:
+        if keep:
+            return trial_merges.trials.keep(path, release=sd_models.unload_model_weights)
+        return trial_merges.trials.discard(path, release=sd_models.unload_model_weights)
+    finally:
+        call_queue.queue_lock.release()
+        sd_models.list_models()
+
+
+def _settle_trial_handler(path: str, keep: bool):
+    if not path:
+        return (*trial_panel(), gr.update(), gr.update())
+    try:
+        result = settle_trial(path, keep)
+    except Exception as e:
+        return (*trial_panel(), _err_html(e), gr.update())
+    name = html.escape(os.path.basename(result))
+    done = (
+        f"<b style='color:#10b981;'>Kept as {name}.</b> Refresh the checkpoint list at the top of the page and pick it there."
+        if keep
+        else f"<b>{name} was deleted.</b> If it was selected at the top of the page, refresh the list and pick another checkpoint."
+    )
+    return (
+        *trial_panel(),
+        f"<div style='margin-top: 6px; font-size: 13px;'>{done}</div>",
+        gr.update(choices=sorted(sd_models.checkpoint_tiles())),
+    )
+
+
+def keep_trial_handler(path: str):
+    return _settle_trial_handler(path, True)
+
+
+def discard_trial_handler(path: str):
+    return _settle_trial_handler(path, False)
 
 
 # --- Quantize Checkpoint --------------------------------------------------
@@ -2088,6 +2158,15 @@ def create_merge_studio_tab():
                     merge_output_name = gr.Textbox(label="Filename to save", placeholder="e.g. merged_anima.safetensors")
                     merge_discard = gr.Textbox(label="Layers to discard (regex)", placeholder="")
 
+                merge_test_first = gr.Checkbox(
+                    label="Test merge: try it before keeping it",
+                    value=False,
+                    info=(
+                        "Saves the file with -TEST in its name. Generate with it, then keep it under the final "
+                        "name or delete it, with the buttons that appear below Merge."
+                    ),
+                )
+
                 with gr.Row(equal_height=True):
                     merge_format = _format_dropdown("Output format (diffusion model)", info=OUTPUT_FORMAT_SPEED_NOTE)
                     merge_clip_format = _format_dropdown("Text encoder format (only for Full mode)", info=OUTPUT_FORMAT_SPEED_NOTE)
@@ -2349,6 +2428,25 @@ def create_merge_studio_tab():
                 with gr.Group(elem_id="checkpoint_doctor_merge_panel"):
                     merge_html = gr.HTML("")
 
+                # Still here after a reload or a restart, for as long as a
+                # test merge is waiting.
+                with gr.Column(visible=False) as trial_box:
+                    with gr.Row():
+                        trial_choice = gr.Dropdown(label="Test merge waiting for a decision", choices=[], scale=3)
+                        trial_keep_btn = gr.Button("Keep", variant="primary", scale=1)
+                        trial_discard_btn = gr.Button("Discard (deletes the file)", variant="stop", scale=1)
+                trial_html = gr.HTML("")
+                _trial_outputs = [trial_box, trial_choice, trial_html, merge_primary]
+                trial_keep_btn.click(fn=keep_trial_handler, inputs=[trial_choice], outputs=_trial_outputs, show_progress=False)
+                trial_discard_btn.click(
+                    fn=discard_trial_handler,
+                    js="mergeStudioConfirmDiscard",
+                    inputs=[trial_choice],
+                    outputs=_trial_outputs,
+                    show_progress=False,
+                )
+                merge_studio_interface.load(fn=trial_panel, outputs=[trial_box, trial_choice], queue=False, show_progress=False)
+
                 # Forge's own flag, reset by shared.state.begin() at the start
                 # of every job, so a stray press between merges is harmless.
                 merge_cancel_btn.click(fn=lambda: shared.state.interrupt(), queue=False, show_progress=False)
@@ -2407,6 +2505,7 @@ def create_merge_studio_tab():
                         merge_save_mode,
                         merge_device,
                         merge_output_name,
+                        merge_test_first,
                         merge_discard,
                         merge_format,
                         merge_clip_format,
@@ -2429,6 +2528,11 @@ def create_merge_studio_tab():
                     # cancelled, refused by the recipe gate or failed.
                     fn=lambda: gr.update(visible=False),
                     outputs=[merge_cancel_btn],
+                    queue=False,
+                    show_progress=False,
+                ).then(
+                    fn=trial_panel,
+                    outputs=[trial_box, trial_choice],
                     queue=False,
                     show_progress=False,
                 )
@@ -2788,6 +2892,8 @@ def create_merge_studio_tab():
             merge_precision,
             merge_text_stage,
             merge_rank,
+            merge_test_first,
+            trial_choice,
             inspector_checkpoint,
             merge_save_metadata,
             merge_config_source,
