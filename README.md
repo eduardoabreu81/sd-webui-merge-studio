@@ -75,7 +75,7 @@ https://github.com/eduardoabreu81/sd-webui-merge-studio
 | **AIO checkpoints** | Build a self-contained checkpoint that loads with no Additional Modules, and have it verified by reopening. | [AIO Checkpoints](../../wiki/AIO-Checkpoints) |
 | **LoRA & VAE baking** | Bake up to 10 LoRAs and a custom VAE into a checkpoint, each at its own strength. | [LoRA Tools](../../wiki/LoRA-Tools) |
 | **LoRA merge** | Combine up to six LoRAs into one adapter, exactly, on a tab of its own. | [LoRA Tools](../../wiki/LoRA-Tools) |
-| **LoRA extraction** | Turn what a finetune changed into a LoRA: pick the model it started from and the finetune, and choose a rank. Both must be unquantized (BF16, FP16 or FP32). | [LoRA Tools](../../wiki/LoRA-Tools) |
+| **LoRA extraction** | Turn what a finetune changed into a LoRA: pick the model it started from and the finetune, and choose a rank. Works best with FP32, FP16 or BF16 files. FP8 and INT8 files work too when you allow them: INT8 comes close to full precision, while FP8 can lose a subtle finetune. Other quantized formats are refused. | [LoRA Tools](../../wiki/LoRA-Tools) |
 | **Anima merges** | Merge across Anima generations with automatic block mapping, and weight chosen layers differently from the rest. | [Anima Merges](../../wiki/Anima-Merges) |
 | **Recipes** | Save the whole setup as JSON and load it back, including an AIO's components and a DARE seed. Loading checks every model and LoRA: files you moved or renamed are found again, and any that are missing or were replaced by a new version under the same name are listed before you merge. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
 | **Inspector** | Read architecture, components, lineage, baked LoRAs and raw metadata — including merges made in other tools. | [Recipes and Inspector](../../wiki/Recipes-and-Inspector) |
@@ -270,6 +270,7 @@ details and troubleshooting — lives in the
 - The **Delta** write rule for inserted blocks follows **[Anima Delta Mix](https://github.com/bestluner-create/Anima-Delta-Mix)** by bestluner-create, whose block maps were verified to agree with Forge Neo's.
 - **Similarity Add Difference** is ported from **[meh](https://github.com/s1dlx/meh)** by s1dlx (MIT, Copyright © 2023 s1dlx).
 - **DARE** is written from *[Language Models are Super Mario](https://arxiv.org/abs/2311.03099)* (Yu et al., arXiv:2311.03099); **[safetensors-merge-supermario](https://github.com/martyn/safetensors-merge-supermario)** (MIT) was the reference implementation consulted.
+- Extracting a LoRA from **FP8 and INT8** checkpoints was suggested by **[Omega-prixel](https://github.com/Omega-prixel)**, whose adapted version of Merge Studio showed it working. Its decoder was based on **[Fizgig](https://github.com/shootthesound/Fizgig)** by Peter Neill (Apache 2.0).
 - Weighted Sum, Add Difference and Sum Twice are written from the formulas **[SuperMerger](https://github.com/hako-mikan/sd-webui-supermerger)** publishes in its README. No code was taken from it.
 - Released under the [MIT License](LICENSE).
 

@@ -1491,7 +1491,7 @@ def _suggested_extract_name(original: str, tuned: str, rank: int) -> str:
     return f"{stem(tuned)}-minus-{stem(original)}-r{int(rank)}.safetensors"
 
 
-def _extract_plan(original: str, tuned: str, rank, conv_rank, dtype: str):
+def _extract_plan(original: str, tuned: str, rank, conv_rank, dtype: str, allow_quantized: bool = False):
     if not original or not tuned:
         return None
     return lora_extract.plan_extraction(
@@ -1500,10 +1500,11 @@ def _extract_plan(original: str, tuned: str, rank, conv_rank, dtype: str):
         rank=int(rank),
         conv_rank=int(conv_rank),
         output_dtype=dtype,
+        allow_quantized=bool(allow_quantized),
     )
 
 
-def extract_preview_handler(original: str, tuned: str, rank, conv_rank, dtype: str):
+def extract_preview_handler(original: str, tuned: str, rank, conv_rank, dtype: str, allow_quantized: bool = False):
     """Badges, the plan, and a suggested filename -- all from headers.
 
     Runs on every change because it costs a header read: the point of the panel
@@ -1516,7 +1517,7 @@ def extract_preview_handler(original: str, tuned: str, rank, conv_rank, dtype: s
     t_html = format_badges_html(t_info, compatible_with_info=o_info) if t_info else ""
 
     try:
-        plan = _extract_plan(original, tuned, rank, conv_rank, dtype)
+        plan = _extract_plan(original, tuned, rank, conv_rank, dtype, allow_quantized)
     except Exception as e:
         return o_html, t_html, _err_html(e), gr.update()
 
@@ -1541,9 +1542,10 @@ def extract_run_handler(
     device: str,
     min_diff,
     filename: str,
+    allow_quantized: bool = False,
 ):
     try:
-        plan = _extract_plan(original, tuned, rank, conv_rank, dtype)
+        plan = _extract_plan(original, tuned, rank, conv_rank, dtype, allow_quantized)
         if plan is None:
             raise ValueError("Select both an original and a tuned checkpoint.")
         if not plan.ok:
@@ -1591,6 +1593,12 @@ def extract_run_handler(
         if result["skipped"]
         else ""
     )
+    if result["only_rounding"]:
+        matrices = plan.decomposable_count
+        skipped += (
+            f"<div style='color: #fcd34d; margin-top: 4px;'>{result['only_rounding']} of {matrices} weight "
+            "matrices changed no more than the quantization's rounding and were left out.</div>"
+        )
     return (
         "<div style='margin-top: 6px; padding: 8px 10px; border-radius: 4px; "
         "background: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; font-size: 12px;'>"
@@ -2445,8 +2453,8 @@ def create_merge_studio_tab():
                     "the size. The panel below shows exactly what would be subtracted **before** anything runs."
                 )
                 gr.Markdown(
-                    "Both checkpoints must be the same architecture and stored in **FP32, FP16 or BF16** — "
-                    "a difference between quantized weights is noise, not a difference, so those are refused."
+                    "Both checkpoints must be the same architecture, ideally stored in **FP32, FP16 or BF16**. "
+                    "FP8 and INT8 checkpoints work too, with the option below; other quantized formats are refused."
                 )
 
                 with gr.Row():
@@ -2470,6 +2478,15 @@ def create_merge_studio_tab():
                         lambda: {"choices": sorted(sd_models.checkpoint_tiles())},
                         "merge_studio_refresh_extract",
                     )
+
+                extract_allow_quantized = gr.Checkbox(
+                    label="Allow FP8 and INT8 checkpoints",
+                    value=False,
+                    info=(
+                        "Converts their weights back before comparing. Part of the quantization's rounding "
+                        "ends up in the LoRA, so use the full-precision version of a model when there is one."
+                    ),
+                )
 
                 extract_preview = gr.HTML("")
 
@@ -2514,6 +2531,7 @@ def create_merge_studio_tab():
 
                 _extract_inputs = [
                     extract_original, extract_tuned, extract_rank, extract_conv_rank, extract_dtype,
+                    extract_allow_quantized,
                 ]
                 _extract_outputs = [
                     extract_original_badge, extract_tuned_badge, extract_preview, extract_filename,
@@ -2534,7 +2552,7 @@ def create_merge_studio_tab():
                     inputs=[
                         dummy_component, extract_original, extract_tuned, extract_rank,
                         extract_conv_rank, extract_dtype, extract_device, extract_min_diff,
-                        extract_filename,
+                        extract_filename, extract_allow_quantized,
                     ],
                     outputs=[extract_result],
                     show_progress=False,

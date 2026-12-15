@@ -969,13 +969,17 @@ class _Routes:
         dtype = pick_choice(body.get("dtype"), choices["lora_dtype"], "dtype", "BF16")
         device = pick_choice(_gpu_alias(body.get("device")), choices["lora_device"], "device", "auto")
         min_diff = as_float(body.get("min_diff"), "min_diff", lora_extract.DEFAULT_MIN_DIFF)
+        allow_quantized = as_bool(body.get("allow_quantized"), False)
 
-        plan = self.ui._extract_plan(original, tuned, rank, conv_rank, dtype)
+        plan = self.ui._extract_plan(original, tuned, rank, conv_rank, dtype, allow_quantized)
         summary = _extract_plan_summary(plan)
         if as_bool(body.get("dry_run"), False):
             return {"plan": summary}
         if not plan.ok:
-            raise ApiError(400, "Extraction refused: " + " ".join(plan.refusals))
+            reasons = " ".join(plan.refusals)
+            if "Allow FP8 and INT8" in reasons:
+                reasons += ' Over the API, that is "allow_quantized": true.'
+            raise ApiError(400, "Extraction refused: " + reasons)
 
         name = safetensors_name(body.get("output_name") or self.ui._suggested_extract_name(original, tuned, rank))
         output_path = self._free(os.path.join(self.ui._lora_output_dir(), name), as_bool(body.get("overwrite"), False))
@@ -998,7 +1002,7 @@ class _Routes:
             finally:
                 console.close()
             _refresh_loras()
-            return {"output": output_path, "plan": summary, **{k: result.get(k) for k in ("tensors", "bytes", "skipped")}}
+            return {"output": output_path, "plan": summary, **{k: result.get(k) for k in ("tensors", "bytes", "skipped", "only_rounding")}}
 
         echo = {k: v for k, v in body.items() if k not in ("overwrite", "dry_run")}
         echo["output_name"] = name
@@ -1076,7 +1080,7 @@ _FIELDS = {
     },
     "quantize": {"checkpoint", "format", "save_mode", "output_name", "overwrite"},
     "repair": {"checkpoint", "in_place", "output_name", "overwrite"},
-    "extract-lora": {"original", "tuned", "rank", "conv_rank", "dtype", "device", "min_diff", "output_name", "overwrite", "dry_run"},
+    "extract-lora": {"original", "tuned", "rank", "conv_rank", "dtype", "device", "min_diff", "allow_quantized", "output_name", "overwrite", "dry_run"},
     "lora-merge": {"loras", "target_rank", "dtype", "device", "output_name", "overwrite", "dry_run"},
 }
 
@@ -1168,6 +1172,8 @@ def _extract_plan_summary(plan) -> dict:
         "only_original": plan.only_original,
         "only_tuned": plan.only_tuned,
         "shape_mismatch": plan.shape_mismatch,
+        "quantized_original": plan.quantized_original or None,
+        "quantized_tuned": plan.quantized_tuned or None,
         "refusals": list(plan.refusals),
         "warnings": list(plan.warnings),
     }

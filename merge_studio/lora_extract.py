@@ -26,14 +26,10 @@ from .checkpoint_inspector import (
     infer_architecture_id,
     read_safetensors_header,
 )
+from .quant_decode import PLAIN_DTYPES, StorageMap, WeightStorage, is_aux_tensor, read_weight
 
 #: Bytes per element for the dtypes an extraction can write.
 _OUTPUT_DTYPE_WIDTHS = {"BF16": 2, "F16": 2, "F32": 4}
-
-#: Storage dtypes a delta can be taken in. Everything else is either a
-#: quantized payload or an index, and subtracting it element-wise produces
-#: noise rather than a difference.
-_FLOAT_DTYPES = frozenset({"F32", "F16", "BF16", "F64"})
 
 KIND_LINEAR = "linear"
 KIND_CONV = "conv"
@@ -225,6 +221,9 @@ class ModulePlan:
     #: `model.diffusion_model.` -- the Anima base releases against their own
     #: republished finetunes.
     key_tuned: str = ""
+    #: How each side stores it, when that is FP8 or INT8; None for plain floats.
+    storage: WeightStorage | None = None
+    storage_tuned: WeightStorage | None = None
 
 
 @dataclass
@@ -256,6 +255,10 @@ class ExtractionPlan:
     only_tuned: int = 0
     shape_mismatch: int = 0
     out_of_scope: int = 0
+
+    #: Formats that will be decoded on each side ("INT8 convrot"), or "".
+    quantized_original: str = ""
+    quantized_tuned: str = ""
 
     modules: list[ModulePlan] = field(default_factory=list)
     refusals: list[str] = field(default_factory=list)
@@ -301,10 +304,11 @@ class ExtractionPlan:
 
 
 def _tensor_entries(header: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The file's weights: the scales and configs of quantized ones are not."""
     return {
         k: v
         for k, v in header.items()
-        if k != "__metadata__" and isinstance(v, dict) and "shape" in v
+        if k != "__metadata__" and isinstance(v, dict) and "shape" in v and not is_aux_tensor(k)
     }
 
 
@@ -326,27 +330,79 @@ def _dominant_prefix(entries: dict[str, dict[str, Any]]) -> str:
     return best if counts[best] else ""
 
 
-def _quantization_refusal(entries: dict[str, dict[str, Any]], label: str) -> str | None:
+def _quantized_weights(
+    entries: dict[str, dict[str, Any]], storage: StorageMap
+) -> dict[str, WeightStorage]:
+    """The diffusion model's matrices that are not stored as plain floats.
+
+    Only what an extraction would read: a quantized text encoder bundled with
+    a BF16 model changes nothing here.
+    """
+    found = {}
+    for key, entry in entries.items():
+        if lora_key_base(key) is None:
+            continue
+        stored = storage.storage(key)
+        if stored is not None and (len(entry.get("shape", ())) >= 2 or not stored.problem):
+            found[key] = stored
+        elif stored is None and entry.get("dtype") not in PLAIN_DTYPES:
+            found[key] = WeightStorage(str(entry.get("dtype")), problem="it cannot be decoded")
+    return found
+
+
+def _quantization_refusal(
+    quantized: dict[str, WeightStorage], label: str, allowed: bool
+) -> str | None:
     """Why this file's weights cannot be subtracted, or None.
 
     Checked here rather than through the inspector's precision label because
-    the question is narrower than "how is this stored": a delta needs floating
-    point on both sides. An INT8 or FP8 payload subtracted element-wise yields
-    noise shaped like a tensor, and an SVD of noise is a confident, useless
-    file -- the worst possible failure, because it looks like it worked.
+    the question is narrower than "how is this stored": a delta needs real
+    weights on both sides. Codes subtracted as they are yield noise shaped like
+    a tensor, and an SVD of noise is a confident, useless file -- the worst
+    possible failure, because it looks like it worked. FP8 and INT8 can be
+    decoded first, and only when asked: the rounding stays in the result.
     """
-    if any(k.endswith(".comfy_quant") for k in entries):
-        return f"{label} is quantized (comfy_quant); a delta needs unquantized weights on both sides."
-
-    offenders = {
-        v.get("dtype", "?")
-        for k, v in entries.items()
-        if len(v.get("shape", ())) >= 2 and v.get("dtype") not in _FLOAT_DTYPES
-    }
-    if offenders:
-        found = ", ".join(sorted(offenders))
-        return f"{label} stores weights as {found}; a delta needs FP32, FP16 or BF16."
+    for stored in quantized.values():
+        if stored.problem:
+            return (
+                f"{label} is quantized as {stored.label} and cannot be decoded: {stored.problem}. "
+                "Use an FP32, FP16 or BF16 version of it."
+            )
+    if quantized and not allowed:
+        return (
+            f"{label} is quantized ({_storage_labels(quantized)}). Use an FP32, FP16 or BF16 version "
+            "if there is one; otherwise turn on 'Allow FP8 and INT8 checkpoints'."
+        )
     return None
+
+
+def _storage_labels(quantized: dict[str, WeightStorage]) -> str:
+    return ", ".join(sorted({stored.label for stored in quantized.values()}))
+
+
+def _rounding_warnings(quantized: dict[str, dict[str, WeightStorage]]) -> list[str]:
+    """What decoding these files costs, in words that match the measurements.
+
+    Against the BF16 build of the same finetune, at rank 64 (2026-12-14): INT8
+    ConvRot kept nearly all of what BF16 gives, on Anima and on MOSS-Image. FP8
+    rounds three times as coarsely; it held up on an Anima turbo finetune,
+    which moves its weights a lot, and on the milder MOSS-Image SFT the LoRA
+    came out further from the real change than no LoRA at all.
+    """
+    sides = [(label, stored) for label, stored in quantized.items() if stored]
+    if not sides:
+        return []
+    names = " and ".join(f"{label} is {_storage_labels(stored)}" for label, stored in sides)
+    warnings = [
+        f"{names}: part of the quantization's rounding ends up in the LoRA. Layers that changed "
+        "no more than that rounding are left out."
+    ]
+    if any(s.kind == "fp8" for _, stored in sides for s in stored.values()):
+        warnings.append(
+            "FP8 rounds about three times as much as INT8. A strong finetune survives it; a subtle one "
+            "may be lost. Prefer an FP16, BF16 or INT8 version if there is one."
+        )
+    return warnings
 
 
 def plan_extraction(
@@ -356,8 +412,12 @@ def plan_extraction(
     rank: int = 64,
     conv_rank: int | None = None,
     output_dtype: str = "BF16",
+    allow_quantized: bool = False,
 ) -> ExtractionPlan:
     """What extracting ``tuned - original`` would do, read from headers only.
+
+    ``allow_quantized`` accepts FP8 and INT8 checkpoints, which are decoded
+    before they are subtracted; their rounding is warned about, not hidden.
 
     Never raises on bad input: an unreadable or incompatible pair comes back as
     a plan whose ``refusals`` say why, so the interface can show the reason in
@@ -379,9 +439,11 @@ def plan_extraction(
         return plan
 
     headers = {}
+    storages = {}
     for label, path in (("Original", original_path), ("Tuned", tuned_path)):
         try:
-            header, _ = read_safetensors_header(path)
+            header, data_offset = read_safetensors_header(path)
+            storages[label] = StorageMap(path, header, data_offset)
         except Exception as exc:
             plan.refusals.append(f"{label} could not be read: {exc}")
             continue
@@ -395,10 +457,15 @@ def plan_extraction(
         return plan
 
     entries = {label: _tensor_entries(h) for label, h in headers.items()}
+    quantized = {label: _quantized_weights(entries[label], storages[label]) for label in entries}
     for label in ("Original", "Tuned"):
-        refusal = _quantization_refusal(entries[label], label)
+        refusal = _quantization_refusal(quantized[label], label, allow_quantized)
         if refusal:
             plan.refusals.append(refusal)
+    plan.quantized_original = _storage_labels(quantized["Original"])
+    plan.quantized_tuned = _storage_labels(quantized["Tuned"])
+    if not plan.refusals:
+        plan.warnings.extend(_rounding_warnings(quantized))
 
     plan.architecture_original = infer_architecture_id(
         headers["Original"], os.path.basename(original_path)
@@ -474,6 +541,10 @@ def plan_extraction(
             plan.shape_mismatch += 1
             continue
 
+        stored = {
+            "storage": quantized["Original"].get(key),
+            "storage_tuned": quantized["Tuned"].get(key_tuned),
+        }
         kind = classify_shape(shape_a)
         if kind == KIND_SKIP:
             continue
@@ -481,7 +552,7 @@ def plan_extraction(
             plan.modules.append(
                 ModulePlan(
                     key=key, kind=kind, shape=shape_a, rank=0,
-                    elements=_numel(shape_a), key_tuned=key_tuned,
+                    elements=_numel(shape_a), key_tuned=key_tuned, **stored,
                 )
             )
             continue
@@ -490,7 +561,7 @@ def plan_extraction(
         plan.modules.append(
             ModulePlan(
                 key=key, kind=kind, shape=shape_a, rank=r,
-                elements=factor_elements(shape_a, r), key_tuned=key_tuned,
+                elements=factor_elements(shape_a, r), key_tuned=key_tuned, **stored,
             )
         )
 
@@ -545,6 +616,10 @@ def extraction_metadata(
     # The detector's name and the matching `modelspec.architecture`, when it
     # recognised the tuned model; the id stays the fallback for when it did not.
     metadata.update(plan.architecture_fields)
+    if plan.quantized_original:
+        metadata["base_quantization"] = plan.quantized_original
+    if plan.quantized_tuned:
+        metadata["target_quantization"] = plan.quantized_tuned
     if clamp_quantile:
         metadata["clamp_quantile"] = str(clamp_quantile)
     return {k: str(v) for k, v in metadata.items()}
@@ -560,6 +635,12 @@ def extraction_metadata(
 #: separates "untouched" from "tuned" cleanly. 1e-5 sits four orders above
 #: the noise and three below the signal.
 DEFAULT_MIN_DIFF = 1e-5
+
+#: How far past its expected rounding a decoded layer must have moved, as a
+#: ratio of squared sums. Measured on real files: rounding alone came to at
+#: most 1.22 of the estimate, and the smallest real change in an INT8 build
+#: to 1.82. FP8 layers below this gave factors worse than leaving them out.
+ROUNDING_MARGIN = 1.3
 
 
 def extract_lora(
@@ -593,6 +674,7 @@ def extract_lora(
 
     out: dict[str, torch.Tensor] = {}
     skipped = 0
+    only_rounding = 0
     total = len(plan.modules)
 
     with torch.no_grad():
@@ -604,11 +686,16 @@ def extract_lora(
                 if base is None:
                     continue
 
-                original = f_orig.get_tensor(module.key).to(torch.float32)
-                delta = (
-                    f_tuned.get_tensor(module.key_tuned or module.key).to(torch.float32)
-                    - original
+                # Decoding is worth the GPU; a plain pair is read as it always was.
+                quantized = module.storage or module.storage_tuned
+                read_on = device if quantized else "cpu"
+                original, rounding = read_weight(f_orig, module.key, module.storage, read_on)
+                tuned, rounding_tuned = read_weight(
+                    f_tuned, module.key_tuned or module.key, module.storage_tuned, read_on
                 )
+                rounding += rounding_tuned
+                delta = tuned - original
+                del tuned
 
                 # A module the tuning barely moved contributes noise, not
                 # signal. Decomposing it anyway is how an extraction ends up
@@ -632,9 +719,18 @@ def extract_lora(
                         progress_cb(index + 1, total, module.key)
                     continue
 
+                # The floor above cannot see this: INT8 alone moves a weight by
+                # about 0.9%, as much as many finetunes do.
+                if rounding and float((delta.double() ** 2).sum()) <= ROUNDING_MARGIN * rounding:
+                    only_rounding += 1
+                    del delta
+                    if progress_cb:
+                        progress_cb(index + 1, total, module.key)
+                    continue
+
                 if module.kind == KIND_VECTOR:
                     suffix = ".diff_b" if module.key.endswith(".bias") else ".diff"
-                    out[base + suffix] = delta.to(torch_dtype).contiguous()
+                    out[base + suffix] = delta.to("cpu", torch_dtype).contiguous()
                     del delta
                     if progress_cb:
                         progress_cb(index + 1, total, module.key)
@@ -660,14 +756,24 @@ def extract_lora(
                 if progress_cb:
                     progress_cb(index + 1, total, module.key)
 
+    if not out:
+        raise ValueError(
+            "Nothing to save: no layer changed more than the quantization's rounding."
+            if only_rounding
+            else "Nothing to save: every layer is below the difference floor."
+        )
+
     metadata = extraction_metadata(plan, min_diff=min_diff, clamp_quantile=clamp_quantile)
     metadata["skipped_below_min_diff"] = str(skipped)
+    if plan.quantized_original or plan.quantized_tuned:
+        metadata["skipped_as_rounding"] = str(only_rounding)
     save_file(out, output_path, metadata=metadata)
 
     return {
         "path": output_path,
         "tensors": len(out),
         "skipped": skipped,
+        "only_rounding": only_rounding,
         "bytes": os.path.getsize(output_path),
     }
 
