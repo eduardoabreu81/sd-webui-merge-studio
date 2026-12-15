@@ -386,6 +386,20 @@ class RecipeReviewGateTests(unittest.TestCase):
         self.assertIn("if recipe_issues and not recipe_issues_ack:", handler)
 
 
+class EmptyPickersTests(unittest.TestCase):
+    def test_every_dropdown_says_what_it_starts_with(self):
+        # Gradio 6 selects the first choice of a dropdown that does not, so
+        # Model A, B and C all came up filled in and Clear All put them back.
+        unsaid = [
+            node.lineno
+            for node in ast.walk(ast.parse(ui_source()))
+            if isinstance(node, ast.Call)
+            and getattr(node.func, "attr", "") == "Dropdown"
+            and "value" not in {k.arg for k in node.keywords}
+        ]
+        self.assertEqual([], unsaid)
+
+
 class CancelButtonTests(unittest.TestCase):
     """Cancel is only on screen while a merge runs. It used to stay there
     after every merge, offering to stop a job that had already ended."""

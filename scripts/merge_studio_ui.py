@@ -1989,13 +1989,16 @@ def create_merge_studio_tab():
                 gr.Markdown("All models (A/B/C) must be checked individually — mixing a compatible A with an incompatible B/C will be rejected with a clear error.")
                 with gr.Row():
                     with gr.Column():
-                        merge_primary = gr.Dropdown(label="Primary Model (A)", choices=sorted(sd_models.checkpoint_tiles()))
+                        # `value=None` on every picker that starts empty: left
+                        # unsaid, Gradio 6 selects the first choice, and a Model
+                        # C nobody chose would take part in the merge.
+                        merge_primary = gr.Dropdown(label="Primary Model (A)", choices=sorted(sd_models.checkpoint_tiles()), value=None)
                         primary_badge = gr.HTML("")
                     with gr.Column() as secondary_col:
-                        merge_secondary = gr.Dropdown(label="Secondary Model (B)", choices=sorted(sd_models.checkpoint_tiles()))
+                        merge_secondary = gr.Dropdown(label="Secondary Model (B)", choices=sorted(sd_models.checkpoint_tiles()), value=None)
                         secondary_badge = gr.HTML("")
                     with gr.Column(visible=False) as tertiary_col:
-                        merge_tertiary = gr.Dropdown(label="Tertiary Model (C)", choices=sorted(sd_models.checkpoint_tiles()))
+                        merge_tertiary = gr.Dropdown(label="Tertiary Model (C)", choices=sorted(sd_models.checkpoint_tiles()), value=None)
                         tertiary_badge = gr.HTML("")
                         # Some modes work with or without Model C, and a
                         # dropdown cannot go back to empty by itself.
@@ -2195,7 +2198,7 @@ def create_merge_studio_tab():
                         # so when the one you picked has none.
                         block_weights_source = gr.Dropdown(
                             label="Copy the rules from another checkpoint",
-                            choices=sorted(sd_models.checkpoint_tiles()),
+                            choices=sorted(sd_models.checkpoint_tiles()), value=None,
                             scale=4,
                         )
                         block_weights_import = gr.Button("Import rules", scale=1)
@@ -2602,7 +2605,7 @@ def create_merge_studio_tab():
                 # test merge is waiting.
                 with gr.Column(visible=False) as trial_box:
                     with gr.Row():
-                        trial_choice = gr.Dropdown(label="Test merge waiting for a decision", choices=[], scale=3)
+                        trial_choice = gr.Dropdown(label="Test merge waiting for a decision", choices=[], value=None, scale=3)
                         trial_keep_btn = gr.Button("Keep", variant="primary", scale=1)
                         trial_discard_btn = gr.Button("Discard (deletes the file)", variant="stop", scale=1)
                 trial_html = gr.HTML("")
@@ -2714,7 +2717,7 @@ def create_merge_studio_tab():
                     "`ValueError: Unknown quantization format for layer ...` when loading. This tool diagnoses and fixes it."
                 )
                 with gr.Row():
-                    doctor_checkpoint = gr.Dropdown(label="Checkpoint", choices=sorted(sd_models.checkpoint_tiles()))
+                    doctor_checkpoint = gr.Dropdown(label="Checkpoint", choices=sorted(sd_models.checkpoint_tiles()), value=None)
                     create_refresh_button([doctor_checkpoint], sd_models.list_models, lambda: {"choices": sorted(sd_models.checkpoint_tiles())}, "merge_studio_refresh_doctor")
 
                 doctor_diagnose_btn = gr.Button("Diagnose")
@@ -2755,13 +2758,13 @@ def create_merge_studio_tab():
                     with gr.Column():
                         extract_original = gr.Dropdown(
                             label="Original — what the tune started from",
-                            choices=sorted(sd_models.checkpoint_tiles()),
+                            choices=sorted(sd_models.checkpoint_tiles()), value=None,
                         )
                         extract_original_badge = gr.HTML("")
                     with gr.Column():
                         extract_tuned = gr.Dropdown(
                             label="Tuned — the finished model",
-                            choices=sorted(sd_models.checkpoint_tiles()),
+                            choices=sorted(sd_models.checkpoint_tiles()), value=None,
                         )
                         extract_tuned_badge = gr.HTML("")
 
@@ -2999,7 +3002,7 @@ def create_merge_studio_tab():
                 with gr.Row():
                     inspector_checkpoint = gr.Dropdown(
                         label="Model",
-                        choices=_inspect_choices(),
+                        choices=_inspect_choices(), value=None,
                         info="Checkpoints, LoRAs, text encoders and VAEs. Type to filter — e.g. 'lora'.",
                     )
 
