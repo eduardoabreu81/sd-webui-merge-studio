@@ -4,6 +4,7 @@ Every case runs on numpy, and on torch too where it is installed: the merge
 uses torch, and the two libraries have to agree on the same formula.
 """
 
+import os
 import unittest
 
 import numpy as np
@@ -184,6 +185,28 @@ class DescriptionTests(unittest.TestCase):
     def test_none_of_them_is_random(self):
         for key in (INTERP_TRIM_DIFFERENCE, INTERP_LOW_RANK_DIFFERENCE, INTERP_COSINE_A, INTERP_COSINE_B):
             self.assertFalse(merge_mode(key).needs_seed)
+
+
+class LowRankRobustnessTests(unittest.TestCase):
+    def test_a_layer_with_nan_does_not_stop_the_merge(self):
+        # The SVD raises on it. Seen in published SDXL files, in a text
+        # encoder layer that nothing reads.
+        from merge_studio.merge_modes import INTERP_LOW_RANK_DIFFERENCE, blend_tensors
+
+        rng = np.random.default_rng(0)
+        a, b = rng.standard_normal((2, 90, 80))
+        b[3, 5] = np.nan
+        out = blend_tensors(INTERP_LOW_RANK_DIFFERENCE, 0.5, 0.0, a, b, xp=np, rank=8, c_is_a=True)
+        self.assertEqual(a.shape, out.shape)
+        self.assertEqual([[3, 5]], np.argwhere(np.isnan(out)).tolist())
+
+    def test_layers_are_only_sent_to_the_gpu_when_the_choice_was_left_open(self):
+        # checkpoint_merge needs torch and Forge, so this reads its source.
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "merge_studio", "checkpoint_merge.py")
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn('if mode.needs_rank and target_device.type == "cpu" and device_choice == "auto":', text)
+        self.assertIn("except torch.cuda.OutOfMemoryError:", text)
 
 
 if __name__ == "__main__":

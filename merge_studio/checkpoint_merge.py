@@ -463,6 +463,30 @@ def _delta_write(w_a, w_b, w_kept, ratio: float, dev):
     return delta_write(w_a, w_b, w_kept, ratio)
 
 
+def _blend_on(device, interp_method, alpha, beta, w_a, w_b, w_c, **kwargs):
+    """`blend_tensors` with this one layer on `device`, and the result back
+    where the layer came from. With no device it runs where the tensors are.
+
+    For the mode that reduces a difference to its strongest directions: that
+    takes four times as long on a CPU, and one layer fits on a card the whole
+    model does not (measured 2026-12-15: 2.9 GB for Krea 2's largest). A layer
+    that does not fit after all is done on the CPU.
+    """
+    if device is not None and w_a.dim() >= 2:
+        try:
+            merged = blend_tensors(
+                interp_method, alpha, beta,
+                *(None if w is None else w.to(device=device) for w in (w_a, w_b, w_c)),
+                **kwargs,
+            )
+            return None if merged is None else merged.to(device=w_a.device)
+        except torch.cuda.OutOfMemoryError:
+            pass
+        # Outside the handler, which would keep the failed tensors alive.
+        memory_management.soft_empty_cache()
+    return blend_tensors(interp_method, alpha, beta, w_a, w_b, w_c, **kwargs)
+
+
 def _merge_module_tree(
     module_a: nn.Module | None,
     module_b: nn.Module | None,
@@ -482,8 +506,12 @@ def _merge_module_tree(
     rand=None,
     rank: int | None = None,
     c_is_a: bool = False,
+    layer_device=None,
 ) -> tuple[int, list[str]]:
-    """translate_name: optional f(name_in_a) -> name_in_b_and_c, or None when
+    """layer_device: where each layer is blended, when that is not where the
+    model stays (see `_blend_on`).
+
+    translate_name: optional f(name_in_a) -> name_in_b_and_c, or None when
     the A-side module has no counterpart on the other side (used for
     cross-generation Anima merges, where B's block indices are shifted).
     Defaults to matching module names one-for-one.
@@ -623,8 +651,8 @@ def _merge_module_tree(
                 del w_a, w_b
                 continue
         else:
-            merged = blend_tensors(
-                interp_method, effective_multiplier, beta, w_a, w_b, w_c,
+            merged = _blend_on(
+                layer_device, interp_method, effective_multiplier, beta, w_a, w_b, w_c,
                 xp=torch, rand=rand, rank=rank, c_is_a=c_is_a,
             )
         del w_c
@@ -1011,6 +1039,13 @@ def merge_checkpoints(
             progress_cb(f"Device: {target_device.type.upper()} ({device_reason})")
         if target_device.type == "cpu":
             memory_management.soft_empty_cache()
+        layer_device = None
+        if mode.needs_rank and target_device.type == "cpu" and device_choice == "auto":
+            gpu = memory_management.get_torch_device()
+            if gpu.type == "cuda":
+                layer_device = gpu
+                if progress_cb:
+                    progress_cb("The model stays in RAM; each layer is blended on the GPU.")
 
         # Cross-generation Anima: block indices shifted when each generation
         # inserted new blocks, so B/C must be looked up by translated name.
@@ -1072,6 +1107,7 @@ def merge_checkpoints(
             rand=merge_rand,
             rank=rank,
             c_is_a=c_is_a,
+            layer_device=layer_device,
             weight_spec=unet_weight_spec,
             block_index=block_layout.block_position if unet_weight_spec else None,
         )

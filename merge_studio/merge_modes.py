@@ -368,6 +368,11 @@ def low_rank(delta, rank: int, xp=None):
     rank = max(1, int(rank))
     if rank >= min(rows, cols) or not bool((matrix != 0).any()):
         return delta
+    # Published files do carry NaN, in layers nothing reads: WAI-Illustrious v16
+    # and IllustriJ v2.1 both have them in CLIP-L's last one. The SVD would stop
+    # the merge there; every other mode passes them through.
+    if not bool(xp.isfinite(matrix).all()):
+        return delta
 
     width = min(rank + _LOW_RANK_OVERSAMPLE, rows, cols)
     if hasattr(xp, "Generator"):  # torch

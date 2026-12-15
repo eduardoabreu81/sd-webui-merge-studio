@@ -70,7 +70,7 @@ https://github.com/eduardoabreu81/sd-webui-merge-studio
 
 | Feature | In short | Details |
 | :--- | :--- | :--- |
-| **Checkpoint merge** | Ten modes, from a plain blend to ones that add only the biggest changes (Trim), only the main ones (Low-Rank), or blend by how alike the two models are (Cosine). The form shows only the models and sliders the chosen mode actually uses. | [Merge Modes](../../wiki/Merge-Modes) |
+| **Checkpoint merge** | Eleven modes, from a plain blend to ones that add only the biggest changes (Trim), only the main ones (Low-Rank), or blend by how alike the two models are (Cosine). The form shows only the models and sliders the chosen mode actually uses. | [Merge Modes](../../wiki/Merge-Modes) |
 | **Test merge** | Not sure about a mix? Tick **Test merge** and it is saved with `-TEST` in its name. Generate with it, then press **Keep** to give it the final name or **Discard** to delete it. It waits for your decision even after a restart. | [Merge Modes](../../wiki/Merge-Modes) |
 | **Convert & quantize** | Pick a precision per component — diffusion model, text encoder, VAE — and rebuild the file. | [Quantization and Formats](../../wiki/Quantization-and-Formats) |
 | **AIO checkpoints** | Build a self-contained checkpoint that loads with no Additional Modules, and have it verified by reopening. | [AIO Checkpoints](../../wiki/AIO-Checkpoints) |
@@ -276,6 +276,7 @@ details and troubleshooting — lives in the
 - **DARE** is written from *[Language Models are Super Mario](https://arxiv.org/abs/2311.03099)* (Yu et al., arXiv:2311.03099); **[safetensors-merge-supermario](https://github.com/martyn/safetensors-merge-supermario)** (MIT) was the reference implementation consulted.
 - Extracting a LoRA from **FP8 and INT8** checkpoints was suggested by **[Omega-prixel](https://github.com/Omega-prixel)**, whose adapted version of Merge Studio showed it working. Its decoder was based on **[Fizgig](https://github.com/shootthesound/Fizgig)** by Peter Neill (Apache 2.0).
 - **Trim Difference**, **Low-Rank Difference** and the two **Cosine Sum** modes, and the **test merge**, were also proposed by **Omega-prixel** (MIT) and rewritten here. The cosine pair was inspired by SuperMerger's modes of that name.
+- **Multi Sum** and the **per-block weights** for Krea 2, SDXL and SD 1.5 come from the same proposal by **Omega-prixel** and were also rewritten here.
 - Weighted Sum, Add Difference and Sum Twice are written from the formulas **[SuperMerger](https://github.com/hako-mikan/sd-webui-supermerger)** publishes in its README. No code was taken from it.
 - Released under the [MIT License](LICENSE).
 
