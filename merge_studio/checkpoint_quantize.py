@@ -18,6 +18,7 @@ from backend.loader import forge_loader
 from modules import shared
 
 from .architecture_guess import architecture_metadata_for_file
+from .forge_capabilities import encoder_state_dict_for_saving
 from .merge_precision import float32_source_storage
 from .quant_utils import PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, detect_incompatible_engine, save_checkpoint_file, to_cpu_contiguous_state_dict
 from .source_precision import round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
@@ -86,7 +87,8 @@ def quantize_checkpoint(checkpoint_path: str, output_path: str, output_format: s
         sd.update(engine.model_config.process_unet_state_dict_for_saving(unet_sd))
         unet_output_keys = set(sd)
         if save_mode == "full":
-            sd.update(engine.model_config.process_clip_state_dict_for_saving(utils.get_state_dict_after_quant(engine.forge_objects.clip.cond_stage_model)))
+            clip_sd = encoder_state_dict_for_saving(utils.get_state_dict_after_quant(engine.forge_objects.clip.cond_stage_model), engine.model_config)
+            sd.update(engine.model_config.process_clip_state_dict_for_saving(clip_sd))
             sd.update(engine.model_config.process_vae_state_dict_for_saving(utils.get_state_dict_after_quant(engine.forge_objects.vae.first_stage_model)))
         else:
             # For Anima, llm_adapter was moved into clip.cond_stage_model by loader.py,

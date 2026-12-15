@@ -335,6 +335,12 @@ class ModuleHygieneTests(unittest.TestCase):
         for banned in ("backend", "backend.loader", "gradio", "modules", "modules_forge"):
             self.assertNotIn(banned, sys.modules)
 
+    def test_a_support_state_reads_as_its_value(self):
+        """The recipe and the API store `str(state)`, and the page looks for
+        "experimental" in it."""
+        self.assertEqual("experimental", str(SupportState.EXPERIMENTAL))
+        self.assertEqual("supported", f"{SupportState.SUPPORTED}")
+
     def test_slot_policies_are_immutable(self):
         policy = get_slot_policy("clip_l")
         with self.assertRaises(Exception):

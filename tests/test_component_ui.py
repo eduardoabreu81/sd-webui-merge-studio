@@ -9,6 +9,7 @@ verified by the smoke test in Task 10 rather than here.
 import os
 import sys
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -16,6 +17,7 @@ from merge_studio.component_ui import (  # noqa: E402
     COMPONENT_FORMAT_CHOICES,
     KEEP_EMBEDDED,
     build_component_rows,
+    component_format_key,
     missing_slot_message,
     parse_component_rows,
 )
@@ -348,6 +350,19 @@ class ParsingTests(unittest.TestCase):
             [{"slot_id": "vae", "value": "/models/ae.safetensors", "format": "fp16"}]
         )
         self.assertEqual("fp16", parsed[0]["output_format"])
+
+    def test_every_label_a_row_offers_maps_to_its_own_format(self):
+        """Looked up among the tab's labels, "FP16" was not found and the
+        component was saved as "same" without a word."""
+        for label, key in COMPONENT_FORMAT_CHOICES:
+            with self.subTest(label=label):
+                self.assertEqual(key, component_format_key(label))
+        self.assertEqual("same", component_format_key(None))
+
+    def test_the_page_reads_the_rows_with_it(self):
+        ui = (Path(__file__).resolve().parent.parent / "scripts" / "merge_studio_ui.py").read_text(encoding="utf-8")
+        body = ui[ui.index("def _parse_component_args("):ui.index("def merge_handler(")]
+        self.assertIn("component_ui.component_format_key(fmt_label)", body)
 
     def test_rows_keep_their_order(self):
         parsed = parse_component_rows(

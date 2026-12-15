@@ -24,7 +24,7 @@ from modules import shared
 from .architecture_guess import architecture_metadata_for_file
 from .aux_inspector import embedded_activation_text, magnitude_markers
 from .checkpoint_inspector import load_custom_vae_state_dict, read_safetensors_header
-from .forge_capabilities import vae_key_prefix_for_saving
+from .forge_capabilities import encoder_state_dict_for_saving, vae_key_prefix_for_saving
 from .merge_precision import float32_source_storage, forced_lora_compute_dtype, fp32_notes, upcast_to_float32
 from .recipe_check import cached_sha256
 from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, debug_print, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, to_cpu_contiguous_state_dict
@@ -372,6 +372,7 @@ def bake_lora_into_checkpoint(
         if save_full:
             clip_sd = utils.get_state_dict_after_quant(clip.cond_stage_model)
             clip_sd.update(clip_overrides)
+            clip_sd = encoder_state_dict_for_saving(clip_sd, engine.model_config)
             processed_clip = fix_anima_state_dict_keys(
                 engine.model_config.process_clip_state_dict_for_saving(clip_sd)
             )

@@ -167,6 +167,19 @@ def _as_prefix_tuple(value) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _family_hint(config) -> str:
+    """Forge's `image_model` for this architecture.
+
+    `huggingface_guess.guess` drops it from the config it returns, once it has
+    matched one, so on a loaded engine only the class still declares it.
+    """
+    for owner in (config, type(config)):
+        declared = getattr(owner, "unet_config", None)
+        if isinstance(declared, dict) and declared.get("image_model"):
+            return str(declared["image_model"])
+    return ""
+
+
 def _latent_format_name(config) -> str:
     latent = getattr(config, "latent_format", None)
     if latent is None:
@@ -209,8 +222,7 @@ def capability_profile_from_engine(engine) -> ForgeCapabilityProfile:
             )
         )
 
-    unet_config = getattr(config, "unet_config", None) or {}
-    family_hint = str(unet_config.get("image_model") or "")
+    family_hint = _family_hint(config)
     repo = str(getattr(config, "huggingface_repo", "") or "")
     latent_name = _latent_format_name(config)
 
@@ -248,6 +260,43 @@ def capability_profile_from_engine(engine) -> ForgeCapabilityProfile:
         semantic_fingerprint=semantic,
         diagnostic_fingerprint=diagnostic,
     )
+
+
+def encoder_state_dict_for_saving(state_dict: dict, model_config) -> dict:
+    """A loaded encoder's state dict under the names a checkpoint is read by.
+
+    Runs before `process_clip_state_dict_for_saving`, which only adds the
+    outer prefix. Two things in between are left to nobody:
+
+    * Forge reads a modern encoder from `qwen3_06b.transformer.` but builds a
+      module with no `transformer` level, so its own names come out as
+      `qwen3_06b.model.*`. Saved like that the encoder is in the file and
+      invisible: the checkpoint opens without an error and without it.
+      Encoders that do have the level (CLIP, T5) already match.
+    * CLIP's token embedding is wrapped to serve textual inversions, and the
+      wrapper lists the same tensor again as `token_embedding.wrapped.weight`.
+      No loader reads that name, and it added 405 MB to an SDXL checkpoint.
+
+    Anima's LLM Adapter sits in the same module but belongs to the diffusion
+    model, so it keeps its name and `fix_anima_state_dict_keys` moves it back.
+    """
+    moved = {}
+    if hasattr(model_config, "clip_target"):
+        for raw in _resolve_clip_target(model_config):
+            role, (namespace,) = _split_target(str(raw))
+            if namespace == f"{role}." or any(k.startswith(namespace) for k in state_dict):
+                continue
+            moved[f"{role}."] = namespace
+
+    out = {}
+    for key, value in state_dict.items():
+        if key.endswith("token_embedding.wrapped.weight") and key.replace(".wrapped.", ".") in state_dict:
+            continue
+        role = key.split(".", 1)[0] + "."
+        if role in moved and not key.startswith(f"{role}llm_adapter."):
+            key = moved[role] + key[len(role):]
+        out[key] = value
+    return out
 
 
 def vae_key_prefix_for_saving(model_config, default: str = "first_stage_model.") -> str:

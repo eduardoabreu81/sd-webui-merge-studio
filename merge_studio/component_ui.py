@@ -40,6 +40,7 @@ COMPONENT_FORMAT_CHOICES = (
     ("FP32", "fp32"),
 )
 SAME_ONLY = (COMPONENT_FORMAT_CHOICES[0],)
+_FORMAT_KEY_BY_LABEL = dict(COMPONENT_FORMAT_CHOICES)
 
 
 @dataclass(frozen=True)
@@ -218,6 +219,16 @@ def missing_slot_message(missing, *, all_slots=()) -> str:
     else:
         listed = " and ".join(parts)
     return f"Select {listed} to save as AIO — or switch to UNet only."
+
+
+def component_format_key(label) -> str:
+    """The format key behind a row's label.
+
+    The rows have their own labels ("FP16"), which the tab-wide format lists
+    do not share ("FP16 (no quantization)"): looked up there, every choice
+    came back as "same".
+    """
+    return _FORMAT_KEY_BY_LABEL.get(label, "same")
 
 
 def parse_component_rows(rows) -> list[dict]:
