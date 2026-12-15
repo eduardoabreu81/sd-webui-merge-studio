@@ -181,7 +181,7 @@ class PerBlockEditorVisibilityTests(unittest.TestCase):
         # The rules replace the Multiplier per layer, and No Interpolation has
         # no multiplier to replace -- it copies Model A through. Leaving the
         # editor on screen there means offering rules that do nothing.
-        self.assertIn("needs_b", self.visibility_handler())
+        self.assertIn("has_multiplier", self.visibility_handler())
 
     def test_both_model_a_and_the_mode_drive_the_accordion(self):
         source = ui_source()
@@ -222,7 +222,7 @@ class AnimaExtendRatioIsCrossGenerationOnlyTests(unittest.TestCase):
         self.assertIn("blocks_a != blocks_b", self.visibility_handler())
 
     def test_a_mode_that_never_reads_model_b_hides_it(self):
-        self.assertIn("needs_b", self.visibility_handler())
+        self.assertIn("has_multiplier", self.visibility_handler())
 
     def test_all_three_controls_drive_it(self):
         source = ui_source()

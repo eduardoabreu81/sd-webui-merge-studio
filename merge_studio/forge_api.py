@@ -530,6 +530,8 @@ class _Routes:
                     "needs_seed": m.needs_seed,
                     "needs_rank": m.needs_rank,
                     "optional_c": m.optional_c,
+                    # Takes share_a, share_b and extra_models, not multiplier.
+                    "multi": m.multi,
                 }
                 for m in merge_modes.MERGE_MODES
             ],
@@ -675,6 +677,7 @@ class _Routes:
         for field, api_field in _RECIPE_TO_API.items():
             if field in settings and settings[field] not in (None, ""):
                 out[api_field] = settings[field]
+        out.update(self._recipe_shares(settings))
         loras = [
             {"name": e.get("name"), "strength": e.get("strength", 1.0)}
             for e in recipe.get("loras") or ()
@@ -683,6 +686,57 @@ class _Routes:
         if loras:
             out["loras"] = loras
         return out
+
+    def _recipe_shares(self, settings):
+        """A Multi Sum recipe's shares and extra slots. Any other mode has
+        them too, unused, and passing those on would be refused."""
+        from merge_studio import merge_modes, multi_sum
+
+        mode = pick_choice(settings.get("interp"), self._choices()["mode"], "mode", merge_modes.INTERP_WEIGHTED_SUM)
+        if not merge_modes.merge_mode(mode).multi:
+            return {}
+        extras = []
+        for i in range(multi_sum.MAX_EXTRA_MODELS):
+            role = multi_sum.extra_role(i)
+            name = settings.get(f"model_{role}")
+            if name:
+                share = settings.get(f"share_{role}")
+                extras.append({"checkpoint": name, "share": 1.0 if share is None else share})
+        shares = {f: settings[f] for f in ("share_a", "share_b") if settings.get(f) is not None}
+        return {**shares, "extra_models": extras}
+
+    def _multi_sum_kwargs(self, mode, params):
+        """The shares of a Multi Sum, checked before the job is queued."""
+        from merge_studio import merge_modes, multi_sum
+
+        given = [f for f in ("share_a", "share_b", "extra_models") if f in params]
+        if not mode.multi:
+            if given:
+                raise ApiError(400, f"{', '.join(given)}: only for mode '{merge_modes.INTERP_MULTI_SUM}'.")
+            return {}
+        requested = params.get("extra_models") or []
+        if not isinstance(requested, (list, tuple)):
+            raise ApiError(400, "'extra_models' must be a list of {checkpoint, share}.")
+        if len(requested) > multi_sum.MAX_EXTRA_MODELS:
+            raise ApiError(400, f"At most {multi_sum.MAX_EXTRA_MODELS} extra models.")
+        extras = []
+        for i, item in enumerate(requested):
+            if not isinstance(item, dict) or set(item) - {"checkpoint", "share"}:
+                raise ApiError(400, f"'extra_models[{i}]' takes a 'checkpoint' and a 'share'.")
+            self._checkpoint(item.get("checkpoint"), f"extra_models[{i}].checkpoint")
+            extras.append((item["checkpoint"], as_float(item.get("share"), f"extra_models[{i}].share", 1.0)))
+        kwargs = {
+            "share_a": as_float(params.get("share_a"), "share_a", 1.0),
+            "share_b": as_float(params.get("share_b"), "share_b", 1.0),
+            "extra_models": extras,
+        }
+        try:
+            multi_sum.plan_shares(
+                params.get("primary"), kwargs["share_a"], params.get("secondary"), kwargs["share_b"], extras
+            )
+        except merge_modes.MergeError as e:
+            raise ApiError(400, str(e))
+        return kwargs
 
     def submit_merge(self, body):
         from merge_studio import anima_remap, checkpoint_merge, merge_modes, trial_merges
@@ -768,6 +822,7 @@ class _Routes:
             rank=as_int(params.get("rank"), "rank", merge_modes.LOW_RANK_DEFAULT),
             merge_precision=pick_choice(params.get("merge_precision"), choices["merge_precision"], "merge_precision", "native"),
             quantize_text_stage=as_bool(params.get("quantize_text_stage"), False),
+            **self._multi_sum_kwargs(mode, params),
         )
         multiplier = as_float(params.get("multiplier"), "multiplier", 0.5)
 
@@ -1119,6 +1174,7 @@ _FIELDS = {
         "output_name", "overwrite", "discard", "format", "clip_format", "vae_format",
         "save_metadata", "config_source", "add_merge_recipe", "bake_vae", "merge_precision",
         "quantize_text_stage", "loras", "components", "test",
+        "share_a", "share_b", "extra_models",
     },
     "bake": {
         "checkpoint", "loras", "output_name", "overwrite", "format", "clip_format", "vae_format",
@@ -1196,6 +1252,7 @@ def _merge_summary(result: dict) -> dict:
         "merged": result.get("merged"),
         "skipped_layers": {k: len(v) for k, v in skipped.items()},
         "loras": result.get("loras"),
+        "shares": result.get("shares") or None,
         "baked_vae": result.get("baked_vae"),
         "anima_remap": result.get("anima_remap"),
         "aio": bool(result.get("modular_full")),

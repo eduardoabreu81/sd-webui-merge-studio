@@ -19,7 +19,7 @@ from typing import Any
 
 from .anima_remap import block_count_from_keys
 from .block_layout import layout_from_keys
-from .merge_lineage import render_lineage_html
+from .merge_lineage import extra_parents, render_lineage_html
 from .architecture_guess import (
     anima_generation,
     detect_prediction_markers,
@@ -1196,6 +1196,16 @@ def _describe_merge_math(raw_method: str, recipe: dict[str, Any]) -> tuple[str, 
             "moved from C, rather than by a fixed ratio.</span>"
         ) + _ratios("α")
 
+    if key == "multi_sum":
+        from .multi_sum import shares_html
+
+        entries = recipe.get("multi_sum")
+        entries = entries if isinstance(entries, list) else []
+        return "Multi Sum", _line(
+            f"<b>Weighted average of {len(entries) or 'several'} models.</b> "
+            "<span style='color:#9ca3af;'>Each one's part of this file:</span>"
+        ) + shares_html(entries)
+
     if "sum_twice" in key:
         return "Sum Twice", _line(
             "<b>Formula:</b> <code style='color: #f97316;'>(1 &minus; &beta;) &times; "
@@ -1605,6 +1615,8 @@ def format_recipe_dashboard_html(info: dict[str, Any]) -> str:
         models_cards = _model_card("Primary Model (A)", p_hash)
         models_cards += _model_card("Secondary Model (B)", s_hash)
         models_cards += _model_card("Tertiary Model (C)", t_hash)
+        for role, extra_hash in extra_parents(recipe):
+            models_cards += _model_card(f"Model {_esc(role)}", extra_hash)
 
         # Components attached when this file was built as an AIO. This is what
         # the recipe *claims*, not what the tensors show -- the two are

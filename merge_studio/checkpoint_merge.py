@@ -54,12 +54,14 @@ from .forge_capabilities import vae_key_prefix_for_saving
 from . import anima_remap
 from . import block_layout
 from . import elemental_weights
+from . import multi_sum
 from .loose_parameters import merge_loose_parameters
 from .merge_precision import bake_patches, float32_source_storage, forced_lora_compute_dtype, fp32_notes, live_state_dict, upcast_to_float32
 from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, set_module_weight, to_cpu_contiguous_state_dict, weight_as_float
 from .precision_stats import dominant_float_dtype, match_dtype
 from .source_precision import apply_component_precision, round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
 from .merge_modes import (
+    INTERP_MULTI_SUM,
     INTERP_NO_INTERPOLATION,
     LOW_RANK_DEFAULT,
     MergeError,
@@ -132,8 +134,13 @@ def _build_metadata(
     merge_precision: str = "native",
     quantize_text_stage: bool = False,
     rank: int = LOW_RANK_DEFAULT,
+    shares: list[dict] | None = None,
+    share_infos: dict | None = None,
 ) -> dict:
-    """Mirrors modules/extras.py::run_modelmerger's metadata handling, so
+    """shares / share_infos: a Multi Sum's `multi_sum.recipe_entries` and the
+    checkpoint behind each name.
+
+    Mirrors modules/extras.py::run_modelmerger's metadata handling, so
     merges produced here carry the same sd_merge_recipe/sd_merge_models
     provenance convention as the native Checkpoint Merger."""
     metadata: dict = {}
@@ -159,7 +166,8 @@ def _build_metadata(
         # No Interpolation takes a single model, so the multiplier slider's
         # value never entered the result. Recording it anyway leaves a number
         # in the recipe that reads like a blend ratio and means nothing.
-        if merge_mode(interp_method).needs_b:
+        # Multi Sum has no multiplier either, only the shares.
+        if merge_mode(interp_method).has_multiplier:
             merge_recipe["multiplier"] = multiplier
         # Only the modes that have one. A beta in the recipe of a mode that
         # ignores it reads like a second ratio was applied, and none was.
@@ -220,21 +228,25 @@ def _build_metadata(
             ]
         sd_merge_models: dict = {}
 
-        def add_model_metadata(key: str, checkpoint_info):
+        def register(checkpoint_info) -> str:
             checkpoint_info.calculate_shorthash()
-            merge_recipe[key] = checkpoint_info.sha256
             sd_merge_models[checkpoint_info.sha256] = {"name": checkpoint_info.name, "legacy_hash": checkpoint_info.hash}
             if (r := checkpoint_info.metadata.get("sd_merge_recipe")) is not None:
                 sd_merge_models["sd_merge_recipe"] = r
             if (m := checkpoint_info.metadata.get("sd_merge_models")) is not None:
                 sd_merge_models["sd_merge_models"] = m
+            return checkpoint_info.sha256
 
         if primary_info:
-            add_model_metadata("primary_model_hash", primary_info)
+            merge_recipe["primary_model_hash"] = register(primary_info)
         if secondary_info:
-            add_model_metadata("secondary_model_hash", secondary_info)
+            merge_recipe["secondary_model_hash"] = register(secondary_info)
         if tertiary_info:
-            add_model_metadata("tertiary_model_hash", tertiary_info)
+            merge_recipe["tertiary_model_hash"] = register(tertiary_info)
+        if shares:
+            merge_recipe["multi_sum"] = [
+                {**entry, "sha256": register(share_infos[entry["name"]])} for entry in shares
+            ]
 
         metadata["sd_merge_recipe"] = json.dumps(merge_recipe)
         metadata["sd_merge_models"] = json.dumps(sd_merge_models)
@@ -700,6 +712,12 @@ def _per_block_spec(
     if not block_weights or not str(block_weights).strip():
         return None
 
+    if merge_mode(interp_method).multi:
+        raise MergeError(
+            f"{merge_mode(interp_method).label} gives each model one share for the whole "
+            "file, so there is no multiplier for a per-block rule to replace. Clear the "
+            "rules, or merge two models at a time."
+        )
     if not merge_mode(interp_method).needs_b:
         raise MergeError(
             f"{merge_mode(interp_method).label} copies Model A through without "
@@ -730,6 +748,70 @@ def _per_block_spec(
     return spec
 
 
+def _blend_in_model(
+    engine_a,
+    checkpoint_info,
+    member: multi_sum.ModelShare,
+    *,
+    tag: str,
+    with_clip: bool,
+    with_vae: bool,
+    use_global_modules: bool,
+    keep_float32: bool,
+    target_device,
+    progress_cb=None,
+) -> tuple[dict, dict, int | None]:
+    """Load one more model of a Multi Sum, blend it into A and drop it again.
+
+    Everything it loads is local, so its memory is free for the next model by
+    the time this returns. A module the model does not have keeps what the
+    blend already holds, as a module missing from B does.
+
+    Returns the modules merged and the names skipped, per component, and the
+    model's block count when it is an Anima of another generation.
+    """
+    if progress_cb:
+        progress_cb(f"Loading {tag}: {member.name}...")
+    engine = _load_engine(
+        checkpoint_info.filename, use_global_modules=use_global_modules, keep_float32=keep_float32
+    )
+    merged = {"unet": 0, "clip": 0, "vae": 0}
+    skipped: dict[str, list[str]] = {"unet": [], "clip": [], "vae": []}
+    try:
+        incompat = detect_incompatible_engine(engine)
+        if incompat:
+            raise MergeError(f"{member.label} is incompatible with this merge: {incompat}.")
+
+        own, theirs = engine_a.forge_objects, engine.forge_objects
+        diffusion_a = own.unet.model.diffusion_model
+        diffusion = theirs.unet.model.diffusion_model
+        remap = _build_anima_translator(engine_a, engine, None, diffusion_a, diffusion, None) or {}
+        if remap and progress_cb:
+            progress_cb(remap["message"])
+
+        parts = [("unet", "UNet", diffusion_a, diffusion, remap.get("translate"))]
+        if with_clip and getattr(own, "clip", None) and getattr(theirs, "clip", None):
+            parts.append(("clip", "CLIP", own.clip.cond_stage_model, theirs.clip.cond_stage_model, None))
+        if with_vae and getattr(own, "vae", None) and getattr(theirs, "vae", None):
+            parts.append(("vae", "VAE", own.vae.first_stage_model, theirs.vae.first_stage_model, None))
+
+        for key, title, module_a, module, translate in parts:
+            merged[key], missed = _merge_module_tree(
+                module_a, module, None, INTERP_MULTI_SUM, member.ratio,
+                target_device=target_device,
+                translate_name=translate,
+                progress_cb=(lambda i, t, n, title=title: progress_cb(f"Merging {title} of {tag} ({i}/{t}): {n}")) if progress_cb else None,
+            )
+            skipped[key] = [f"{member.label}: {name}" for name in missed]
+        return merged, skipped, remap.get("from_blocks")
+    finally:
+        # Every local holding a part of the model, or it stays until the frame
+        # of a raised error is gone.
+        engine = theirs = diffusion = parts = module = None
+        memory_management.soft_empty_cache()
+        gc.collect()
+
+
 def merge_checkpoints(
     primary_name: str,
     secondary_name: str | None,
@@ -758,8 +840,15 @@ def merge_checkpoints(
     merge_precision: str = "native",
     quantize_text_stage: bool = False,
     rank: int = LOW_RANK_DEFAULT,
+    share_a: float = 1.0,
+    share_b: float = 1.0,
+    extra_models: list[tuple[str, float]] | None = None,
 ) -> dict:
-    """merge_precision: "native" keeps Model A's precision and Forge's LoRA
+    """share_a / share_b / extra_models: Multi Sum only, and it ignores the
+    multiplier. The shares of A and B, and a (name, share) pair for each further
+    model (multi_sum.py).
+
+    merge_precision: "native" keeps Model A's precision and Forge's LoRA
     math (float16 on most GPUs); "fp32" upcasts Model A's diffusion model,
     merges and applies LoRAs in float32 and quantizes from that result
     (merge_precision.py). A quantized Model A keeps its quantized layers;
@@ -786,6 +875,18 @@ def merge_checkpoints(
     if not mode.needs_c:
         tertiary_name = None
 
+    shares = []
+    if mode.multi:
+        shares = multi_sum.plan_shares(
+            primary_name, share_a, secondary_name, share_b, extra_models or ()
+        )
+        # The first model after A takes the ordinary two-model path below, at
+        # its share of the two. The rest follow one at a time.
+        secondary_name = shares[1].name
+        multiplier = shares[1].ratio
+        # The slider is off screen in this mode and keeps its value.
+        anima_extend_ratio = 0.0
+
     # Decided before anything expensive happens. With no selections this is the
     # traditional path, unchanged down to the global module list it reads.
     selections = _parse_component_selections(component_selections)
@@ -797,6 +898,8 @@ def merge_checkpoints(
     primary_info = _checkpoint_info(primary_name)
     secondary_info = _checkpoint_info(secondary_name) if secondary_name else None
     tertiary_info = _checkpoint_info(tertiary_name) if tertiary_name else None
+    # Looked up here so a name that is gone fails before any model is loaded.
+    share_infos = {m.name: _checkpoint_info(m.name) for m in shares}
 
     # Fast architecture compatibility check before heavy engine loading
     try:
@@ -805,25 +908,20 @@ def merge_checkpoints(
         fam_a = get_model_family(p_insp.get("architecture", ""))
         _guard_unsupported_submodules(p_insp, "Primary Model (A)")
 
-        if secondary_info:
-            s_insp = inspect_checkpoint(secondary_info.filename)
-            fam_b = get_model_family(s_insp.get("architecture", ""))
-            _guard_unsupported_submodules(s_insp, "Secondary Model (B)")
-            _guard_anima_block_order(p_insp, s_insp, fam_a, fam_b, "Secondary Model (B)")
-            if fam_a != "other" and fam_b != "other" and fam_a != fam_b:
+        others = [(secondary_info, "Secondary Model (B)", "Model B"), (tertiary_info, "Tertiary Model (C)", "Model C")]
+        if mode.multi:
+            others = [(share_infos[m.name], m.label, m.label) for m in shares[1:]]
+        for info, label, short in others:
+            if info is None:
+                continue
+            insp = inspect_checkpoint(info.filename)
+            fam = get_model_family(insp.get("architecture", ""))
+            _guard_unsupported_submodules(insp, label)
+            _guard_anima_block_order(p_insp, insp, fam_a, fam, label)
+            if fam_a != "other" and fam != "other" and fam_a != fam:
                 arch_a = p_insp.get("architecture", "Unknown")
-                arch_b = s_insp.get("architecture", "Unknown")
-                raise MergeError(f"Incompatible models: Model A is '{arch_a}' ({fam_a.upper()}) but Model B is '{arch_b}' ({fam_b.upper()}). Checkpoints from different architecture families cannot be merged.")
-
-        if tertiary_info:
-            t_insp = inspect_checkpoint(tertiary_info.filename)
-            fam_c = get_model_family(t_insp.get("architecture", ""))
-            _guard_unsupported_submodules(t_insp, "Tertiary Model (C)")
-            _guard_anima_block_order(p_insp, t_insp, fam_a, fam_c, "Tertiary Model (C)")
-            if fam_a != "other" and fam_c != "other" and fam_a != fam_c:
-                arch_a = p_insp.get("architecture", "Unknown")
-                arch_c = t_insp.get("architecture", "Unknown")
-                raise MergeError(f"Incompatible models: Model A is '{arch_a}' ({fam_a.upper()}) but Model C is '{arch_c}' ({fam_c.upper()}). Checkpoints from different architecture families cannot be merged.")
+                arch = insp.get("architecture", "Unknown")
+                raise MergeError(f"Incompatible models: Model A is '{arch_a}' ({fam_a.upper()}) but {short} is '{arch}' ({fam.upper()}). Checkpoints from different architecture families cannot be merged.")
     except MergeError:
         raise
     except Exception:
@@ -860,7 +958,7 @@ def merge_checkpoints(
 
         if secondary_info:
             if progress_cb:
-                progress_cb("Loading Secondary Model (B)...")
+                progress_cb(f"Loading {shares[1].label}: {shares[1].name}..." if shares else "Loading Secondary Model (B)...")
             engine_b = _load_engine(
                 secondary_info.filename,
                 use_global_modules=composition.secondary_uses_global_modules,
@@ -868,7 +966,7 @@ def merge_checkpoints(
             )
             incompat = detect_incompatible_engine(engine_b)
             if incompat:
-                raise MergeError(f"Secondary Model (B) is incompatible with this merge: {incompat}.")
+                raise MergeError(f"{shares[1].label if shares else 'Secondary Model (B)'} is incompatible with this merge: {incompat}.")
         if tertiary_info:
             if progress_cb:
                 progress_cb("Loading Tertiary Model (C)...")
@@ -1020,6 +1118,29 @@ def merge_checkpoints(
         vae_b = vae_c = None
         memory_management.soft_empty_cache()
         gc.collect()
+
+        share_entries = multi_sum.recipe_entries(shares)
+        if share_entries and anima_remap_note:
+            share_entries[1]["from_blocks"] = anima_remap_note["from_blocks"]
+        for position, member in enumerate(shares[2:], start=3):
+            counts, missed, from_blocks = _blend_in_model(
+                engine_a, share_infos[member.name], member,
+                tag=f"{member.label}, {position} of {len(shares)}",
+                with_clip=composition.merge_text_encoder,
+                with_vae=composition.merge_vae and not is_custom_vae and not strip_vae,
+                use_global_modules=composition.secondary_uses_global_modules,
+                keep_float32=fp32,
+                target_device=target_device,
+                progress_cb=progress_cb,
+            )
+            merged_unet = max(merged_unet, counts["unet"])
+            merged_clip = max(merged_clip, counts["clip"])
+            merged_vae = max(merged_vae, counts["vae"])
+            skipped_unet += missed["unet"]
+            skipped_clip += missed["clip"]
+            skipped_vae += missed["vae"]
+            if from_blocks:
+                share_entries[position - 1]["from_blocks"] = from_blocks
 
         applied_loras = []
         if loras:
@@ -1235,6 +1356,8 @@ def merge_checkpoints(
                 merge_precision=merge_precision,
                 quantize_text_stage=quantize_text_stage,
                 rank=rank,
+                shares=share_entries,
+                share_infos=share_infos,
             )
         )
 
@@ -1269,6 +1392,7 @@ def merge_checkpoints(
             "merge_precision": merge_precision,
             "save_mode": save_mode,
             "loras": applied_loras,
+            "shares": share_entries,
             "baked_vae": os.path.basename(bake_vae) if is_custom_vae else ("none" if strip_vae else None),
             "modular_full": composition.modular,
             "validated": validation.validated,

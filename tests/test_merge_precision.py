@@ -254,7 +254,8 @@ class WiringTests(unittest.TestCase):
         bake = source("merge_studio", "lora_bake.py")
         self.assertIn("float32_source_storage(backend.args.dynamic_args, checkpoint_path) if fp32", bake)
         merge = source("merge_studio", "checkpoint_merge.py")
-        self.assertEqual(merge.count("keep_float32=fp32"), 3)
+        # A, B, C and each further model of a Multi Sum.
+        self.assertEqual(merge.count("keep_float32=fp32"), 4)
         self.assertIn("float32_source_storage(backend.args.dynamic_args, primary_info.filename) if fp32", merge)
 
     def test_fp32_is_a_plain_output_format(self):

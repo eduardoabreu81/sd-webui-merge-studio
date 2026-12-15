@@ -31,6 +31,7 @@ from merge_studio import (  # noqa: E402
     lora_merge,
     lora_tags,
     merge_modes,
+    multi_sum,
     quant_repair,
     recipe_check,
     trial_merges,
@@ -604,8 +605,20 @@ RECIPE_FIELDS = (
     "anima_extend_rule", "merge_precision", "quantize_text_stage", "rank",
 )
 
+# Multi Sum's controls, in the order `multi_controls` lists them on the page:
+# the shares of A and B, then a model and its share for each extra slot.
+MULTI_ROLES = tuple(multi_sum.extra_role(i) for i in range(multi_sum.MAX_EXTRA_MODELS))
+MULTI_FIELDS = ("share_a", "share_b") + tuple(
+    f"{kind}_{role}" for role in MULTI_ROLES for kind in ("model", "share")
+)
+RECIPE_FIELDS += MULTI_FIELDS
 
-_MODEL_SLOT_LABELS = {"primary": "Model A", "secondary": "Model B", "tertiary": "Model C"}
+
+_MODEL_SLOT_LABELS = {
+    "primary": "Model A", "secondary": "Model B", "tertiary": "Model C",
+    **{f"model_{role}": f"Model {role}" for role in MULTI_ROLES},
+}
+_EXTRA_MODEL_FIELDS = tuple(f"model_{role}" for role in MULTI_ROLES)
 
 
 def _recipes_dir() -> str:
@@ -753,6 +766,12 @@ def save_recipe_handler(recipe_name: str, *values):
         dds, strengths, lora_count = rest[:MAX_LORAS], rest[MAX_LORAS:2 * MAX_LORAS], rest[2 * MAX_LORAS]
 
         settings = dict(zip(RECIPE_FIELDS, scalars))
+        # An extra slot left over from another mode is not part of this merge,
+        # and recording it would make loading the recipe look for the file.
+        takes_extras = _mode_for(settings.get("interp")).multi
+        for field in _EXTRA_MODEL_FIELDS:
+            if not takes_extras or settings.get(field) == NONE_LABEL:
+                settings[field] = None
         models, lora_pool, vae_pool = _recipe_pools()
         hasher = _recipe_hasher()
 
@@ -814,10 +833,10 @@ def load_recipe_handler(recipe_name: str):
         + [gr.update()]
         + [gr.update() for _ in range(MAX_LORAS)]
         # secondary_col, tertiary_col, merge_beta, merge_seed,
-        # merge_rank, merge_mode_html, block_weights_accordion,
+        # merge_rank, multi_col, merge_mode_html, block_weights_accordion,
         # merge_block_profile. The status HTML is appended by the caller, so it
         # is not counted here.
-        + [gr.update() for _ in range(8)]
+        + [gr.update() for _ in range(9)]
     )
     try:
         with open(_recipe_path(recipe_name), "r", encoding="utf-8") as f:
@@ -834,6 +853,10 @@ def load_recipe_handler(recipe_name: str):
             """Resolves a file-bearing setting by name, then by content."""
             val = settings.get(field)
             if not val:
+                if field in _EXTRA_MODEL_FIELDS:
+                    # Emptied even when an older recipe has no such slot, or a
+                    # model picked before loading would join the merge.
+                    return gr.update(value=NONE_LABEL)
                 return gr.update(value=val) if field in settings else gr.update()
             stored = files.get(field) or {}
             same = stored.get("name") == val
@@ -884,13 +907,9 @@ def load_recipe_handler(recipe_name: str):
         slots = max(1, min(MAX_LORAS, int(recipe.get("lora_slots", 1) or 1), max(len(loras), 1)))
         row_updates = [gr.update(visible=(i < slots)) for i in range(MAX_LORAS)]
 
-        method = INTERP_LABEL_TO_KEY.get(settings.get("interp"), settings.get("interp"))
-        try:
-            mode = merge_modes.merge_mode(method)
-        except Exception:
-            # A recipe naming a mode this build does not have. The rest of it
-            # still loads; the picker keeps whatever is selected.
-            mode = merge_modes.MERGE_MODES_BY_KEY[merge_modes.INTERP_WEIGHTED_SUM]
+        # A recipe naming a mode this build does not have still loads the rest
+        # of itself; the picker keeps whatever is selected.
+        mode = _mode_for(settings.get("interp"))
 
         issues = recipe_check.blocking_issues(resolutions)
         if issues:
@@ -908,6 +927,7 @@ def load_recipe_handler(recipe_name: str):
                 gr.update(visible=mode.needs_beta),
                 gr.update(visible=mode.needs_seed),
                 gr.update(visible=mode.needs_rank),
+                gr.update(visible=mode.multi),
                 gr.update(value=merge_modes.merge_mode_panel(mode.key)),
                 block_weights_visibility(
                     settings.get("primary", ""), settings.get("interp", "")
@@ -930,24 +950,79 @@ def load_recipe_handler(recipe_name: str):
         return blank + [_err_html(e), gr.update(), gr.update()]
 
 
+def _mode_for(value: str) -> merge_modes.MergeMode:
+    """The mode a label or key names, or Weighted Sum for one not in this build."""
+    try:
+        return merge_modes.merge_mode(INTERP_LABEL_TO_KEY.get(value, value))
+    except Exception:
+        return merge_modes.MERGE_MODES_BY_KEY[merge_modes.INTERP_WEIGHTED_SUM]
+
+
+def _split_multi(values) -> tuple[float, float, list[tuple[str, float]]]:
+    """`multi_controls` as the shares of A and B and the extra models. An empty
+    slot stays in as an empty name, so a role keeps its place."""
+    share_a, share_b = (float(v or 0.0) for v in values[:2])
+    slots = values[2:]
+    extras = [
+        ("" if name in (None, NONE_LABEL) else name, float(share or 0.0))
+        for name, share in zip(slots[::2], slots[1::2])
+    ]
+    return share_a, share_b, extras
+
+
+def multi_rows_update(*names):
+    """One empty slot after the last one in use, the way the LoRA rows grow."""
+    used = [i for i, name in enumerate(names) if name and name != NONE_LABEL]
+    shown = min(len(names), (used[-1] if used else -1) + 2)
+    return [gr.update(visible=i < shown) for i in range(len(names))]
+
+
+def multi_sum_preview(interp_label: str, primary_name: str, secondary_name: str, *values):
+    """What each model will be of the finished file, and which cannot join it."""
+    if not _mode_for(interp_label).multi:
+        return ""
+    if not primary_name:
+        return "<div style='font-size:12px;color:#9ca3af;'>Select a Primary Model (A) to see each model's part.</div>"
+    share_a, share_b, extras = _split_multi(values)
+    try:
+        plan = multi_sum.plan_shares(primary_name, share_a, secondary_name, share_b, extras)
+    except merge_modes.MergeError as e:
+        return f"<div style='font-size:12px;color:#9ca3af;'>{html.escape(str(e))}</div>"
+
+    warnings = {}
+    info_a = _get_cached_checkpoint_info(primary_name) or {}
+    family_a = get_model_family(info_a.get("architecture", ""))
+    for member in plan[1:]:
+        info = _get_cached_checkpoint_info(member.name) or {}
+        family = get_model_family(info.get("architecture", ""))
+        if "other" not in (family, family_a) and family != family_a:
+            warnings[member.name] = (
+                f"{info.get('architecture')} cannot be averaged with Model A ({info_a.get('architecture')})."
+            )
+        elif family == family_a == "anima" and (info.get("block_count") or 0) > (info_a.get("block_count") or 0):
+            warnings[member.name] = (
+                f"Has {info.get('block_count')} blocks and Model A has {info_a.get('block_count')}: "
+                "the larger Anima must be Model A."
+            )
+    return multi_sum.shares_html(multi_sum.recipe_entries(plan), warnings)
+
+
 def merge_update_method(value: str):
     """The form follows the mode. Every answer comes from MERGE_MODES."""
     method = INTERP_LABEL_TO_KEY.get(value, value)
-    try:
-        mode = merge_modes.merge_mode(method)
-    except Exception:
-        mode = merge_modes.MERGE_MODES_BY_KEY[merge_modes.INTERP_WEIGHTED_SUM]
+    mode = _mode_for(value)
 
     config_choices = ["A"] + (["B"] if mode.needs_b else []) + (["C"] if mode.needs_c else [])
 
     return [
-        gr.update(visible=mode.needs_b),                     # multiplier
+        gr.update(visible=mode.has_multiplier),              # multiplier
         gr.update(visible=mode.needs_b),                     # Model B column
         gr.update(visible=mode.needs_c),                     # Model C column
         gr.update(visible=mode.needs_beta,
                   label=mode.beta_label or "Beta (β)"),      # beta
         gr.update(visible=mode.needs_seed),                  # seed
         gr.update(visible=mode.needs_rank),                  # rank
+        gr.update(visible=mode.multi),                       # Multi Sum's shares
         gr.update(value=merge_modes.merge_mode_panel(method)),           # the panel
         gr.update(choices=config_choices, value=config_choices),
     ]
@@ -1024,12 +1099,7 @@ def block_weights_visibility(primary_name: str, interp_label: str = ""):
     """
     if _weightable_layout(primary_name) is None:
         return gr.update(visible=False)
-    try:
-        blends = merge_modes.merge_mode(
-            INTERP_LABEL_TO_KEY.get(interp_label, interp_label)
-        ).needs_b
-    except Exception:
-        blends = True
+    blends = _mode_for(interp_label).has_multiplier
     return gr.update(visible=blends)
 
 
@@ -1053,12 +1123,7 @@ def anima_extend_ratio_visibility(
     beside it, which answer two halves of the same question (how much of the
     donor reaches an inserted block, and in what form) and so appear together.
     """
-    try:
-        blends = merge_modes.merge_mode(
-            INTERP_LABEL_TO_KEY.get(interp_label, interp_label)
-        ).needs_b
-    except Exception:
-        blends = True
+    blends = _mode_for(interp_label).has_multiplier
     if not blends:
         return gr.update(visible=False), gr.update(visible=False)
     blocks_a = _anima_block_count(primary_name)
@@ -1223,14 +1288,16 @@ def merge_handler(
     quantize_text_stage: bool = False,
     recipe_issues: list | None = None,
     recipe_issues_ack: bool = False,
-    *component_and_lora_args,
+    *tail_args,
 ):
-    # One variadic, split at a known boundary: the component rows come first
-    # in the inputs list, the LoRA rows after. Two variadics is not a thing
-    # Gradio can express.
-    _split = MAX_COMPONENT_ROWS * 3
-    component_args = component_and_lora_args[:_split]
-    lora_args = component_and_lora_args[_split:]
+    # One variadic, split at known boundaries: the component rows come first
+    # in the inputs list, then the LoRA rows, then Multi Sum's controls. Two
+    # variadics is not a thing Gradio can express.
+    _loras_at = MAX_COMPONENT_ROWS * 3
+    _multi_at = _loras_at + MAX_LORAS * 2
+    component_args = tail_args[:_loras_at]
+    lora_args = tail_args[_loras_at:_multi_at]
+    multi_args = tail_args[_multi_at:]
     if not primary_name:
         gr.Warning("Select a Primary Model (A).")
         return gr.update(), "<div>Select a Primary Model (A).</div>"
@@ -1261,6 +1328,12 @@ def merge_handler(
             return gr.update(), f"<div>{message}</div>"
 
         interp_method = INTERP_LABEL_TO_KEY.get(interp_label, merge_modes.INTERP_NO_INTERPOLATION)
+        mode = _mode_for(interp_label)
+        multi_kwargs = (
+            dict(zip(("share_a", "share_b", "extra_models"), _split_multi(multi_args)))
+            if mode.multi
+            else {}
+        )
         output_format = FORMAT_LABEL_TO_KEY.get(format_label, "same")
         clip_output_format = FORMAT_LABEL_TO_KEY.get(clip_format_label, "same")
         vae_output_format = FORMAT_LABEL_TO_KEY.get(vae_format_label, "same")
@@ -1334,11 +1407,14 @@ def merge_handler(
             component_selections=component_selections,
             progress_cb=progress_cb,
             beta=float(beta or 0.0),
-            block_weights=block_weights or "",
+            # The editor is off screen in a mode without a Multiplier and keeps
+            # its text, which is then not part of this merge.
+            block_weights=(block_weights or "") if mode.has_multiplier else "",
             seed=int(seed or 0),
             merge_precision=merge_precision,
             quantize_text_stage=bool(quantize_text_stage),
             rank=int(rank or merge_modes.LOW_RANK_DEFAULT),
+            **multi_kwargs,
         )
 
         if test_first:
@@ -1425,6 +1501,7 @@ def merge_handler(
             + support
             + remap_desc
             + baked_vae_desc
+            + multi_sum.shares_html(result.get("shares") or ())
             + (f"<b>Baked LoRAs:</b> {loras_desc}<br>" if loras_desc else "")
             + f"</div>"
         )
@@ -1439,7 +1516,14 @@ def merge_handler(
             gr.Warning(f"LoRA(s) with LLM adapter weights baked in: {', '.join(llm_adapter_hits)}. Anima's own training guidance says never to train these alongside a LoRA.", duration=10)
             report += f"<div style='color:orange; margin-top: 6px;'>Warning: {', '.join(llm_adapter_hits)} contains LLM adapter weights — not recommended by Anima's own training guidance.</div>"
         if skipped_total:
-            if remap and not remap.get("extend_ratio"):
+            smaller = sorted({s["from_blocks"] for s in result.get("shares") or () if s.get("from_blocks")})
+            if smaller:
+                report += (
+                    f"<div style='color:#6b7280; margin-top: 6px;'>{skipped_total} layer(s) are missing from the "
+                    f"smaller Anima models ({', '.join(f'{n}-block' for n in smaller)}) and were averaged without "
+                    "them. This is expected.</div>"
+                )
+            elif remap and not remap.get("extend_ratio"):
                 report += (
                     f"<div style='color:#6b7280; margin-top: 6px;'>{skipped_total} layer(s) kept from Model A "
                     f"(the {remap['inserted_blocks']} blocks Anima's expansion inserted have no counterpart in a "
@@ -1992,6 +2076,48 @@ def create_merge_studio_tab():
                         visible=False,
                     )
 
+                # Multi Sum only. A and B keep their own pickers above; what is
+                # new is a share for everyone and the slots after B.
+                with gr.Column(visible=False) as multi_col:
+                    with gr.Row():
+                        multi_share_a = gr.Slider(minimum=0.0, maximum=5.0, value=1.0, step=0.05, label="Share of Model A")
+                        multi_share_b = gr.Slider(minimum=0.0, maximum=5.0, value=1.0, step=0.05, label="Share of Model B")
+                    multi_dds, multi_rows, multi_controls = [], [], [multi_share_a, multi_share_b]
+                    for _role in MULTI_ROLES:
+                        with gr.Row(visible=not multi_rows) as _multi_row:
+                            _multi_dd = gr.Dropdown(
+                                label=f"Model {_role}",
+                                choices=[NONE_LABEL] + sorted(sd_models.checkpoint_tiles()),
+                                value=NONE_LABEL,
+                                scale=3,
+                            )
+                            _multi_share = gr.Slider(
+                                minimum=0.0, maximum=5.0, value=1.0, step=0.05, label=f"Share of Model {_role}", scale=2,
+                            )
+                        multi_rows.append(_multi_row)
+                        multi_dds.append(_multi_dd)
+                        multi_controls += [_multi_dd, _multi_share]
+                    create_refresh_button(
+                        multi_dds,
+                        refresh_models_and_cache,
+                        lambda: {"choices": [NONE_LABEL] + sorted(sd_models.checkpoint_tiles())},
+                        "merge_studio_refresh_multi",
+                    )
+                    multi_preview = gr.HTML("")
+
+                for _multi_dd in multi_dds:
+                    _multi_dd.change(
+                        fn=multi_rows_update, inputs=multi_dds, outputs=multi_rows, show_progress=False, queue=False,
+                    )
+                for _control in (merge_interp, merge_primary, merge_secondary, *multi_controls):
+                    _control.change(
+                        fn=multi_sum_preview,
+                        inputs=[merge_interp, merge_primary, merge_secondary, *multi_controls],
+                        outputs=[multi_preview],
+                        show_progress=False,
+                        queue=False,
+                    )
+
                 merge_mode_html = gr.HTML(
                     merge_modes.merge_mode_panel(merge_modes.INTERP_WEIGHTED_SUM)
                 )
@@ -2367,7 +2493,7 @@ def create_merge_studio_tab():
                     inputs=[merge_interp],
                     outputs=[
                         merge_multiplier, secondary_col, tertiary_col,
-                        merge_beta, merge_seed, merge_rank, merge_mode_html, merge_config_source,
+                        merge_beta, merge_seed, merge_rank, multi_col, merge_mode_html, merge_config_source,
                     ],
                     show_progress=False,
                     queue=False,
@@ -2414,6 +2540,7 @@ def create_merge_studio_tab():
                     merge_save_metadata, merge_config_source, merge_add_recipe, merge_bake_vae,
                     anima_extend_rule, merge_precision, merge_text_stage, merge_rank,
                 ]
+                recipe_scalars += multi_controls  # MULTI_FIELDS
                 recipe_dds = [dd for dd, _ in merge_lora_rows]
                 recipe_sts = [st for _, st in merge_lora_rows]
 
@@ -2431,7 +2558,7 @@ def create_merge_studio_tab():
                         + [lora_count_state] + merge_lora_row_layouts
                         + [
                             secondary_col, tertiary_col, merge_beta, merge_seed, merge_rank,
-                            merge_mode_html, block_weights_accordion,
+                            multi_col, merge_mode_html, block_weights_accordion,
                             merge_block_profile, recipe_status,
                             recipe_review_state, recipe_review_ack,
                         ]
@@ -2561,6 +2688,7 @@ def create_merge_studio_tab():
                         recipe_review_ack,
                         *[c for row in merge_component_rows for c in row],
                         *[c for pair in merge_lora_rows for c in pair],
+                        *multi_controls,
                     ],
                     outputs=[merge_primary, merge_html],
                     show_progress=False,

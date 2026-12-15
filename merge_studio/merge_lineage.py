@@ -61,6 +61,19 @@ def _ratio_text(recipe: dict) -> str:
     return ""
 
 
+def extra_parents(recipe: dict) -> list[tuple[str, str]]:
+    """(role, hash) of a Multi Sum's models beyond the two that the usual
+    fields name."""
+    named = {recipe.get(field) for _, field in _ROLES}
+    entries = recipe.get("multi_sum")
+    found = []
+    for entry in entries if isinstance(entries, list) else ():
+        h = entry.get("sha256") if isinstance(entry, dict) else None
+        if isinstance(h, str) and h and h not in named:
+            found.append((str(entry.get("role") or "?"), h))
+    return found
+
+
 def _method(recipe: dict) -> str:
     return str(recipe.get("merge_method") or recipe.get("interp_method") or recipe.get("type") or "")
 
@@ -80,6 +93,7 @@ def build_lineage(recipe: dict, models: Any) -> LineageNode:
             h = rec.get(field)
             if isinstance(h, str) and h:
                 out.append(node(role, h, depth))
+        out.extend(node(role, h, depth) for role, h in extra_parents(rec))
         return tuple(out)
 
     def node(role: str, h: str, depth: int) -> LineageNode:

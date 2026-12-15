@@ -34,6 +34,7 @@ INTERP_TRIM_DIFFERENCE = "trim_difference"
 INTERP_LOW_RANK_DIFFERENCE = "low_rank_difference"
 INTERP_COSINE_A = "cosine_a"
 INTERP_COSINE_B = "cosine_b"
+INTERP_MULTI_SUM = "multi_sum"
 
 #: Directions per layer Low-Rank Difference keeps unless told otherwise.
 LOW_RANK_DEFAULT = 64
@@ -83,6 +84,15 @@ class MergeMode:
     #: measuring B against A's stem instead would subtract A's own finetune
     #: (see `delta_write`).
     delta_from_c: bool = False
+    #: Whether the mode averages any number of models by their shares, instead
+    #: of weighing B with the Multiplier (see `multi_sum`).
+    multi: bool = False
+
+    @property
+    def has_multiplier(self) -> bool:
+        """Whether the Multiplier means something. What replaces it or builds
+        on it -- per-block rules, the inserted-block blend -- goes with it."""
+        return self.needs_b and not self.multi
 
 
 MERGE_MODES: tuple[MergeMode, ...] = (
@@ -222,6 +232,21 @@ MERGE_MODES: tuple[MergeMode, ...] = (
         needs_b=True,
         needs_c=False,
         needs_beta=False,
+    ),
+    MergeMode(
+        key=INTERP_MULTI_SUM,
+        label="Multi Sum",
+        formula="(a·A + b·B + c·M3 + ...) / (a + b + c + ...)",
+        description=(
+            "Averages up to eight models in one go, each with its own share. "
+            "Only the proportions count: 1, 1 and 2 is the same as 25%, 25% "
+            "and 50%. Equal shares weigh every model the same, which a chain "
+            "of 50% merges does not."
+        ),
+        needs_b=True,
+        needs_c=False,
+        needs_beta=False,
+        multi=True,
     ),
 )
 
@@ -474,7 +499,7 @@ def blend_tensors(
     * Trim Difference, Low-Rank Difference and the two Cosine Sums -- proposed
       by Omega-prixel, from their adapted version of this extension (MIT,
       issue #1), and rewritten here. The cosine pair was inspired by
-      SuperMerger's modes of that name.
+      SuperMerger's modes of that name. Multi Sum is from the same proposal.
     """
     mode = merge_mode(interp_method)
     if mode.needs_c and w_c is None:
@@ -482,7 +507,9 @@ def blend_tensors(
             return None
         w_c = w_a
 
-    if interp_method == INTERP_WEIGHTED_SUM:
+    # Multi Sum comes here once per model, with alpha already that model's
+    # share of everything blended so far.
+    if interp_method in (INTERP_WEIGHTED_SUM, INTERP_MULTI_SUM):
         return _lerp(w_a, w_b, alpha)
 
     if interp_method == INTERP_ADD_DIFFERENCE:
@@ -590,6 +617,8 @@ def merge_mode_panel(method: str) -> str:
     ratios = "α and β" if mode.needs_beta else ("α" if mode.needs_b else "none")
     if mode.needs_rank:
         ratios += " and rank"
+    if mode.multi:
+        models, ratios = "A, B and up to 6 more", "one share per model"
 
     def badge(text: str) -> str:
         return (
