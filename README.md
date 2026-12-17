@@ -7,16 +7,17 @@
 <div align="center">
 
 [![Forge Neo](https://img.shields.io/badge/Forge-Neo-blue)](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)
-[![Gradio](https://img.shields.io/badge/Gradio-4.x-orange)](https://gradio.app/)
-[![Version](https://img.shields.io/badge/Version-0.9.0-brightgreen)](https://github.com/eduardoabreu81/sd-webui-merge-studio/releases)
+[![reForge](https://img.shields.io/badge/reForge-Gradio_6-blue)](https://github.com/Panchovix/stable-diffusion-webui-reForge)
+[![Gradio](https://img.shields.io/badge/Gradio-4.x_%7C_6-orange)](https://gradio.app/)
+[![Version](https://img.shields.io/badge/Version-0.10.0-brightgreen)](https://github.com/eduardoabreu81/sd-webui-merge-studio/releases)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Wiki](https://img.shields.io/badge/📖-Wiki-blueviolet)](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki)
 
-> **Model merging, conversion, LoRA baking, and inspection for [Stable Diffusion WebUI Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)** · **[📖 Full documentation on the Wiki](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki)**
+> **Model merging, conversion, LoRA baking, and inspection for [Stable Diffusion WebUI Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo) and [reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge)** · **[📖 Full documentation on the Wiki](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki)**
 
 </div>
 
-Merge Studio brings the most useful model-management tools into a single Forge Neo tab. Merge compatible checkpoints, convert model precision, bake LoRAs and VAEs, inspect model metadata, save reusable recipes, and repair common quantization metadata issues without leaving the WebUI.
+Merge Studio brings the most useful model-management tools into a single tab of Forge Neo or reForge. Merge compatible checkpoints, convert model precision, bake LoRAs and VAEs, inspect model metadata, save reusable recipes, and repair common quantization metadata issues without leaving the WebUI.
 
 Unlike traditional checkpoint mergers, Merge Studio can work with the quantized models that Forge Neo already knows how to load — including FP8, MXFP8, INT8 and INT8 ConvRot, NVFP4, W4A8 and W6A8 — and can write all of them, with the same layers kept at full precision as the official builds of the newer models.
 
@@ -34,6 +35,14 @@ Unlike traditional checkpoint mergers, Merge Studio can work with the quantized 
 ---
 
 ## 🆕 What's New
+
+### v0.10.0 - Runs On reForge
+
+- **Runs on reForge** - the same install now also works on [reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge) (Panchovix, Gradio 6): merging, converting, LoRA baking, LoRA tools, the Inspector and the Doctor. It writes the diffusion model only; AIO files still need Forge Neo. No reForge file is changed
+- **Conversions run on the GPU** - each layer is quantized on the graphics card, one at a time, so the model itself does not have to fit. On our test card (A40), converting Anima to W4A8 went from 206 to 20 seconds. A layer that does not fit is done on the CPU, and **Device → CPU** keeps everything there. The file can differ slightly from one made on the CPU, with the same precision
+- **Extracted LoRAs are closer to the finetune** - extraction used to trim the strongest 1% of each layer, which is what the finetune changed most. It no longer does, unless you tick **Limit the strongest values (0.99)**. LoRAs you already extracted do not change
+- **SDXL converts to INT8 ConvRot** - it always stopped with `Regular Hadamard size must be a power of 4, got 128`. Other models with layers of that width are fixed too, also for W4A8 and W6A8
+- **Krea 2 models at different scales merge evenly** - a file that came out of a long chain of merges can store part of its attention tens of times larger, and it took over the merge without a word. Those parts are now brought to Model A's scale first. Ordinary files are not touched. Found by [@Omega-prixel](https://github.com/Omega-prixel) ([#1](https://github.com/eduardoabreu81/sd-webui-merge-studio/issues/1)), thank you!
 
 ### v0.9.0 - Working AIO, Multi Sum and New Merge Modes
 
@@ -54,7 +63,7 @@ Full version history: [Changelog](https://github.com/eduardoabreu81/sd-webui-mer
 
 ## 📦 Installation
 
-1. Open Forge Neo WebUI.
+1. Open Forge Neo or reForge.
 2. Go to **Extensions** → **Install from URL**.
 3. Paste:
 
@@ -67,7 +76,7 @@ https://github.com/eduardoabreu81/sd-webui-merge-studio
 6. Open the new **Merge Studio** tab.
 
 > [!IMPORTANT]
-> Merge Studio is built for **Forge Neo** and follows the model support provided by Forge Neo itself.
+> Merge Studio is built for **Forge Neo** and follows the models it can load. It also runs on an up-to-date **reForge** (the `main` branch), where it writes the diffusion model only: see [Merge Studio on reForge](https://github.com/eduardoabreu81/sd-webui-merge-studio/wiki/reForge).
 
 ---
 
