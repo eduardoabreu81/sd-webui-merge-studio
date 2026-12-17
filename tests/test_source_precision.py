@@ -35,6 +35,30 @@ def fake_dtypes():
     return FakeDtype, FakeTensor
 
 
+class FinerTensorsTests(unittest.TestCase):
+    """The F32 norms of a BF16 file, which reForge's loader rounds (host_reforge.py)."""
+
+    def found(self, tensors):
+        from merge_studio.source_precision import finer_tensors
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "model.safetensors"
+            write_source_header(path, tensors)
+            return finer_tensors(str(path))
+
+    def test_the_norms_of_a_bf16_file(self):
+        many = {f"model.diffusion_model.blocks.{i}.weight": "BF16" for i in range(5)}
+        norm, scale = "model.diffusion_model.blocks.0.qnorm.scale", "model.diffusion_model.blocks.0.weight_scale"
+        self.assertEqual(self.found({**many, norm: "F32", scale: "F32", "vae.conv.weight": "F32"}), {"blocks.0.qnorm.scale": norm})
+
+    def test_a_file_without_prefixes(self):
+        many = {f"blocks.{i}.weight": "BF16" for i in range(5)}
+        self.assertEqual(self.found({**many, "blocks.0.norm.scale": "F32"}), {"blocks.0.norm.scale": "blocks.0.norm.scale"})
+
+    def test_an_f32_file_is_not_finer_than_itself(self):
+        self.assertEqual(self.found({f"blocks.{i}.weight": "F32" for i in range(3)}), {})
+
+
 class SourcePrecisionTests(unittest.TestCase):
     def test_same_restores_bf16_dtype_recorded_in_source_header(self):
         try:

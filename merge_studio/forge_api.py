@@ -504,7 +504,7 @@ class _Routes:
         return {
             "mode": [(m.label, m.key) for m in merge_modes.MERGE_MODES],
             "format": list(ui.OUTPUT_FORMAT_CHOICES),
-            "save_mode": list(ui.SAVE_MODE_CHOICES),
+            "save_mode": [c for c in ui.SAVE_MODE_CHOICES if c[1] != "full" or not ui.host.is_reforge()],
             "device": list(ui.DEVICE_CHOICES),
             "anima_extend_rule": list(ui.ANIMA_EXTEND_RULE_CHOICES),
             "merge_precision": list(ui.MERGE_PRECISION_CHOICES),
@@ -991,13 +991,14 @@ class _Routes:
         if output_format == "same":
             raise ApiError(400, "'format' must be a format other than 'same'.")
         save_mode = pick_choice(body.get("save_mode"), choices["save_mode"], "save_mode", "unet_only")
+        device = pick_choice(body.get("device"), choices["device"], "device", "auto")
         output_name = safetensors_name(body.get("output_name"))
         output_path = self._free(os.path.join(self.sd_models.model_path, output_name), as_bool(body.get("overwrite"), False))
 
         def run(job):
             try:
                 result = checkpoint_quantize.quantize_checkpoint(
-                    checkpoint_path, output_path, output_format, save_mode=save_mode,
+                    checkpoint_path, output_path, output_format, save_mode=save_mode, device_choice=device,
                     progress_cb=self._progress(job, "quantize"),
                 )
             except checkpoint_quantize.QuantizeError as e:
@@ -1071,6 +1072,7 @@ class _Routes:
         device = pick_choice(_gpu_alias(body.get("device")), choices["lora_device"], "device", "auto")
         min_diff = as_float(body.get("min_diff"), "min_diff", lora_extract.DEFAULT_MIN_DIFF)
         allow_quantized = as_bool(body.get("allow_quantized"), False)
+        clamp = lora_extract.CLAMP_QUANTILE if as_bool(body.get("limit"), False) else None
 
         plan = self.ui._extract_plan(original, tuned, rank, conv_rank, dtype, allow_quantized)
         summary = _extract_plan_summary(plan)
@@ -1099,7 +1101,9 @@ class _Routes:
                     console.update(f"Extracting {name}", done, total)
 
             try:
-                result = lora_extract.extract_lora(plan, output_path, min_diff=min_diff, device=device, progress_cb=progress_cb)
+                result = lora_extract.extract_lora(
+                    plan, output_path, min_diff=min_diff, clamp_quantile=clamp, device=device, progress_cb=progress_cb
+                )
             finally:
                 console.close()
             _refresh_loras()
@@ -1180,9 +1184,9 @@ _FIELDS = {
         "checkpoint", "loras", "output_name", "overwrite", "format", "clip_format", "vae_format",
         "save_mode", "device", "bake_vae", "merge_precision",
     },
-    "quantize": {"checkpoint", "format", "save_mode", "output_name", "overwrite"},
+    "quantize": {"checkpoint", "format", "save_mode", "device", "output_name", "overwrite"},
     "repair": {"checkpoint", "in_place", "output_name", "overwrite"},
-    "extract-lora": {"original", "tuned", "rank", "conv_rank", "dtype", "device", "min_diff", "allow_quantized", "output_name", "overwrite", "dry_run"},
+    "extract-lora": {"original", "tuned", "rank", "conv_rank", "dtype", "device", "min_diff", "allow_quantized", "limit", "output_name", "overwrite", "dry_run"},
     "lora-merge": {"loras", "target_rank", "dtype", "device", "output_name", "overwrite", "dry_run"},
 }
 

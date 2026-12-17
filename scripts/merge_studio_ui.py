@@ -25,6 +25,7 @@ from merge_studio import (  # noqa: E402
     component_ui,
     block_layout,
     elemental_weights,
+    host,
     lora_bake,
     lora_extract,
     lora_labels,
@@ -197,7 +198,7 @@ def run_inspection_handler(entry: str) -> str:
 FORMAT_LABEL_TO_KEY = dict(OUTPUT_FORMAT_CHOICES)
 
 COMPATIBLE_MODELS_NOTE = (
-    "**Which models work here:** anything Forge Neo can load as a normal checkpoint through the standard model loader "
+    f"**Which models work here:** anything {'reForge' if host.is_reforge() else 'Forge Neo'} can load as a normal checkpoint through the standard model loader "
     "(SD1, SDXL, Flux, Anima, etc.) in plain precision (fp16/bf16) or quantized via the MixedPrecisionOps system "
     "(fp8/int8/nvfp4/mxfp8/convrot). **Does NOT work** for Nunchaku/SVDQuant checkpoints or GGUF/nf4/fp4 storage — "
     "those store weights in a completely different way and are rejected with a clear error instead of producing a "
@@ -1747,6 +1748,7 @@ def extract_run_handler(
     min_diff,
     filename: str,
     allow_quantized: bool = False,
+    limit: bool = False,
 ):
     try:
         plan = _extract_plan(original, tuned, rank, conv_rank, dtype, allow_quantized)
@@ -1782,6 +1784,7 @@ def extract_run_handler(
                 plan,
                 output_path,
                 min_diff=float(min_diff),
+                clamp_quantile=lora_extract.CLAMP_QUANTILE if limit else None,
                 device=device,
                 progress_cb=progress_cb,
             )
@@ -2315,7 +2318,8 @@ def create_merge_studio_tab():
                     )
 
                 merge_save_mode = gr.Radio(
-                    choices=[label for label, _ in SAVE_MODE_CHOICES],
+                    # reForge: the diffusion model only (host.FULL_SAVE_REFUSED)
+                    choices=[label for label, key in SAVE_MODE_CHOICES if key != "full" or not host.is_reforge()],
                     value=SAVE_MODE_CHOICES[0][0],
                     label="Save mode",
                     info="UNet Only produces a much smaller file (matches native 'Save UNet Only') -- use it if you already load this checkpoint's VAE/text encoder as separate files.",
@@ -2381,7 +2385,7 @@ def create_merge_studio_tab():
                         "merge_studio_refresh_vae",
                     )
 
-                with gr.Accordion("AIO Components", open=True) as merge_components_accordion:
+                with gr.Accordion("AIO Components", open=True, visible=not host.is_reforge()) as merge_components_accordion:
                     gr.Markdown(
                         "An AIO carries its own text encoder and VAE. Pick the file for each "
                         "component this architecture needs, or keep what the checkpoint already "
@@ -2818,6 +2822,15 @@ def create_merge_studio_tab():
                         ),
                     )
 
+                extract_limit = gr.Checkbox(
+                    label="Limit the strongest values (0.99)",
+                    value=False,
+                    info=(
+                        "Off keeps the difference as it is. On trims the largest 1% of each layer, as kohya's extractor "
+                        "does and Merge Studio did up to 0.9.0: the LoRA comes out weaker and further from the tuned model."
+                    ),
+                )
+
                 extract_filename = gr.Textbox(
                     label="Save as", placeholder="picked automatically from the two model names"
                 )
@@ -2849,7 +2862,7 @@ def create_merge_studio_tab():
                     inputs=[
                         dummy_component, extract_original, extract_tuned, extract_rank,
                         extract_conv_rank, extract_dtype, extract_device, extract_min_diff,
-                        extract_filename, extract_allow_quantized,
+                        extract_filename, extract_allow_quantized, extract_limit,
                     ],
                     outputs=[extract_result],
                     show_progress=False,

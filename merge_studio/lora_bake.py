@@ -15,21 +15,26 @@ import os
 
 import torch
 
-import backend.args
-from backend import memory_management, utils
-from backend.loader import forge_loader
-from backend.state_dict import state_dict_prefix_replace
 from modules import shared
 
+from . import host
 from .architecture_guess import architecture_metadata_for_file
 from .aux_inspector import embedded_activation_text, magnitude_markers
 from .checkpoint_inspector import load_custom_vae_state_dict, read_safetensors_header
 from .forge_capabilities import encoder_state_dict_for_saving, vae_key_prefix_for_saving
 from .merge_precision import float32_source_storage, forced_lora_compute_dtype, fp32_notes, upcast_to_float32
 from .recipe_check import cached_sha256
-from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, debug_print, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, to_cpu_contiguous_state_dict
+from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, conversion_device, convert_module_tree_precision, debug_print, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, to_cpu_contiguous_state_dict
 from .precision_stats import dominant_float_dtype, match_dtype
 from .source_precision import round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
+
+if host.is_reforge():
+    from .host_reforge import LoraNetworks, backend, forge_loader, memory_management, state_dict_prefix_replace, utils
+else:
+    import backend.args
+    from backend import memory_management, utils
+    from backend.loader import forge_loader
+    from backend.state_dict import state_dict_prefix_replace
 
 
 class BakeError(RuntimeError):
@@ -42,7 +47,16 @@ def _import_lora_networks():
     # "network" (sd_forge_lora itself does "import network" internally).
     import networks  # type: ignore
 
-    return networks
+    return LoraNetworks(networks) if host.is_reforge() else networks
+
+
+def _refuse_adapter_lora(lora_path: str) -> None:
+    """reForge keeps Anima's adapter out of the model the LoRA is applied to (host_reforge.py)."""
+    if host.is_reforge():
+        raise BakeError(
+            f"{os.path.basename(lora_path)} changes Anima's LLM adapter, which Merge Studio cannot bake on reForge. "
+            "It works on Forge Neo."
+        )
 
 
 def _load_lora_state_dict(lora_path: str) -> dict:
@@ -246,6 +260,8 @@ def bake_lora_into_checkpoint(
     them once."""
 
     fp32 = merge_precision == "fp32"
+    if save_mode == "full" and host.is_reforge():
+        raise BakeError(host.FULL_SAVE_REFUSED)
 
     if progress_cb:
         progress_cb("Loading base checkpoint...")
@@ -256,7 +272,7 @@ def bake_lora_into_checkpoint(
     # without an embedded VAE fail with "You do not have VAE state dict!".
     # FP32 also has to survive the load: Forge would store an F32 base as BF16.
     with float32_source_storage(backend.args.dynamic_args, checkpoint_path) if fp32 else contextlib.nullcontext():
-        engine = forge_loader(checkpoint_path, additional_state_dicts=shared.opts.forge_additional_modules)
+        engine = forge_loader(checkpoint_path, additional_state_dicts=getattr(shared.opts, "forge_additional_modules", None))
 
     try:
         incompat = detect_incompatible_engine(engine)
@@ -291,6 +307,8 @@ def bake_lora_into_checkpoint(
             lora_sd = _load_lora_state_dict(lora_path)
 
             touches_llm_adapter = _lora_touches_llm_adapter(lora_sd)
+            if touches_llm_adapter:
+                _refuse_adapter_lora(lora_path)
             if touches_llm_adapter and progress_cb:
                 progress_cb(f"WARNING: {os.path.basename(lora_path)} contains LLM adapter weights (Anima guidance says never to train these alongside a LoRA)")
 
@@ -318,6 +336,7 @@ def bake_lora_into_checkpoint(
         unet_overrides = {}
         clip_overrides = {}
         vae_overrides = {}
+        convert_on = conversion_device(device_choice, memory_management.get_torch_device())
 
         if output_format != "same":
             if progress_cb:
@@ -326,6 +345,7 @@ def bake_lora_into_checkpoint(
                 unet.model.diffusion_model,
                 output_format,
                 progress_cb=(lambda i, total, name: progress_cb(f"Quantizing ({i}/{total}): {name}")) if progress_cb else None,
+                layer_device=convert_on,
                 quant_input_dtype=torch.float32 if fp32 else torch.bfloat16,
             )
 
@@ -336,6 +356,7 @@ def bake_lora_into_checkpoint(
                 clip.cond_stage_model,
                 clip_output_format,
                 progress_cb=(lambda i, total, name: progress_cb(f"Quantizing text encoder ({i}/{total}): {name}")) if progress_cb else None,
+                layer_device=convert_on,
                 skip_names=LLM_ADAPTER_MODULE_NAMES,
             )
 
@@ -350,6 +371,7 @@ def bake_lora_into_checkpoint(
                 engine.forge_objects.vae.first_stage_model,
                 vae_output_format,
                 progress_cb=(lambda i, total, name: progress_cb(f"Quantizing VAE ({i}/{total}): {name}")) if progress_cb else None,
+                layer_device=convert_on,
             )
 
         if progress_cb:
@@ -395,7 +417,7 @@ def bake_lora_into_checkpoint(
             # For Anima, llm_adapter was moved into clip.cond_stage_model by loader.py,
             # but on disk it is part of Anima's DiT (model.diffusion_model.llm_adapter.*).
             # We must include it even in unet_only mode!
-            clip_sd = utils.get_state_dict_after_quant(clip.cond_stage_model)
+            clip_sd = utils.get_state_dict_after_quant(clip.cond_stage_model) if clip is not None else {}
             dit_dtype = dominant_float_dtype(sd)
             for k, v in clip_sd.items():
                 if "llm_adapter" in k:

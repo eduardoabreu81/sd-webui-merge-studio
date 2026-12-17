@@ -167,7 +167,7 @@ def _as_prefix_tuple(value) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _family_hint(config) -> str:
+def declared_family(config) -> str:
     """Forge's `image_model` for this architecture.
 
     `huggingface_guess.guess` drops it from the config it returns, once it has
@@ -222,7 +222,7 @@ def capability_profile_from_engine(engine) -> ForgeCapabilityProfile:
             )
         )
 
-    family_hint = _family_hint(config)
+    family_hint = declared_family(config)
     repo = str(getattr(config, "huggingface_repo", "") or "")
     latent_name = _latent_format_name(config)
 

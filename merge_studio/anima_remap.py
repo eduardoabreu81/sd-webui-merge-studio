@@ -250,8 +250,12 @@ def is_anima_engine(engine) -> bool:
     this breaks exactly when Forge breaks, never a release earlier.
     """
     try:
-        from .forge_capabilities import capability_profile_from_engine, is_anima_profile
+        from . import host
+        from .forge_capabilities import capability_profile_from_engine, declared_family, is_anima_profile
 
+        if host.is_reforge():
+            # ComfyUI's config has no map of text encoders to profile, and declares the family itself.
+            return declared_family(engine.model_config) == "anima"
         return is_anima_profile(capability_profile_from_engine(engine))
     except Exception:
         # An engine that cannot even be profiled is not one this path handles.

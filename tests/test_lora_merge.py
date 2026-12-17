@@ -195,10 +195,7 @@ class CompressionTests(unittest.TestCase):
         self.assertEqual([(8, 8)], calls)
 
     def test_clamping_is_off_by_default(self):
-        # The extractor clamps at 0.99 because a checkpoint difference can
-        # carry singular directions a trained adapter never would. These
-        # inputs are trained adapters; clamping them would alter files the
-        # user did not ask to have altered.
+        # Clamping would alter files the user did not ask to have altered.
         import inspect
 
         default = inspect.signature(compress_factors).parameters["clamp_quantile"].default

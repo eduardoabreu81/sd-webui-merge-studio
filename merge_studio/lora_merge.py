@@ -398,11 +398,8 @@ def compress_factors(big_u, big_v, rank: int, xp, clamp_quantile: float | None =
     rank-64 adapters, against the 1280 x 1280 the dense product would be. The
     saving is the whole reason this is affordable on a CPU.
 
-    `clamp_quantile` defaults to **None**, unlike the extractor's 0.99. There
-    the input is a checkpoint difference, which can carry a handful of enormous
-    singular directions that a trained adapter never would. Here the inputs are
-    trained adapters, already bounded by their own training; clamping them
-    would quietly alter files the user did not ask to have altered.
+    `clamp_quantile` defaults to **None**: clamping would quietly alter files
+    the user did not ask to have altered.
     """
     q_u, r_u = xp.linalg.qr(big_u)
     q_v, r_v = xp.linalg.qr(big_v.T)

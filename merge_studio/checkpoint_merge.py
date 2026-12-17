@@ -25,17 +25,16 @@ import re
 import torch
 import torch.nn as nn
 
-import backend.args
-from backend import memory_management
-from backend.loader import forge_loader
 from modules import sd_models, shared
 
+from . import host
 from .lora_bake import (
     _import_lora_networks,
     _load_lora_state_dict,
     _lora_activation_text,
     _lora_touches_llm_adapter,
     _pick_device,
+    _refuse_adapter_lora,
 )
 from .checkpoint_inspector import load_custom_vae_state_dict
 from .architecture_guess import architecture_metadata_for_file
@@ -63,8 +62,9 @@ from . import multi_sum
 from .llm_adapter import find_adapter, restore_source_precision, without_adapter
 from .loose_parameters import merge_loose_parameters
 from .merge_precision import bake_patches, float32_source_storage, forced_lora_compute_dtype, fp32_notes, live_state_dict, upcast_to_float32
-from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, convert_module_tree_precision, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, set_module_weight, to_cpu_contiguous_state_dict, weight_as_float
+from .quant_utils import LLM_ADAPTER_MODULE_NAMES, PLAIN_FORMATS, SAFETENSORS_FLOAT_DTYPES, conversion_device, convert_module_tree_precision, debug_print, detect_incompatible_engine, fix_anima_state_dict_keys, is_quantized, is_quantized_tensor, save_checkpoint_file, set_module_weight, to_cpu_contiguous_state_dict, weight_as_float
 from .precision_stats import dominant_float_dtype, match_dtype
+from .qk_align import QKAligner
 from .source_precision import PLAIN_COMPONENT_FORMATS, apply_component_precision, round_float32_rest_to_bf16, source_precision_keys, try_match_source_dtypes
 from .merge_modes import (
     INTERP_MULTI_SUM,
@@ -76,6 +76,14 @@ from .merge_modes import (
     make_seeded_rand,
     merge_mode,
 )
+
+if host.is_reforge():
+    from .host_reforge import backend, forge_loader, memory_management
+else:
+    import backend.args
+    from backend import memory_management
+    from backend.loader import forge_loader
+
 
 def _sanitize_metadata(metadata: dict) -> dict[str, str]:
     out = {}
@@ -112,7 +120,7 @@ def _load_engine(
     """
     if additional_state_dicts is None:
         additional_state_dicts = (
-            shared.opts.forge_additional_modules if use_global_modules else []
+            (getattr(shared.opts, "forge_additional_modules", None) or []) if use_global_modules else []
         )
     with float32_source_storage(backend.args.dynamic_args, checkpoint_path) if keep_float32 else contextlib.nullcontext():
         return forge_loader(checkpoint_path, additional_state_dicts=list(additional_state_dicts))
@@ -607,6 +615,7 @@ def _merge_module_tree(
 
     weighted_names = [n for n, m in named_a.items() if getattr(m, "weight", None) is not None]
     total = len(weighted_names)
+    align_qk = QKAligner.for_model(named_a)
     merged_count = 0
     skipped: list[str] = []
 
@@ -684,6 +693,9 @@ def _merge_module_tree(
                 continue
             if w_c.device != dev:
                 w_c = w_c.to(device=dev)
+
+        if align_qk is not None:
+            w_b, w_c = align_qk(name, w_a, w_b), align_qk(name, w_a, w_c)
 
         if delta_kept is not None or delta_from_c:
             floor = w_c if delta_from_c else weight_as_float(delta_kept)
@@ -766,6 +778,8 @@ def _merge_module_tree(
         merged_count += loose_merged
         skipped.extend(loose_skipped)
 
+    if align_qk is not None and align_qk.summary():
+        debug_print(align_qk.summary())
     return merged_count, skipped
 
 
@@ -941,6 +955,8 @@ def merge_checkpoints(
     lists as its text stage (Krea 2's text-fusion blocks), when quantizing
     from full precision (quant_profiles.py)."""
     fp32 = merge_precision == "fp32"
+    if save_mode == "full" and host.is_reforge():
+        raise MergeError(host.FULL_SAVE_REFUSED)
     # Which models a mode needs is a property of the mode, declared once in
     # MERGE_MODES rather than restated here every time one is added.
     mode = merge_mode(interp_method)
@@ -1294,6 +1310,8 @@ def merge_checkpoints(
                 lora_sd = _load_lora_state_dict(lora_path)
 
                 touches_llm_adapter = _lora_touches_llm_adapter(lora_sd)
+                if touches_llm_adapter:
+                    _refuse_adapter_lora(lora_path)
                 if touches_llm_adapter and progress_cb:
                     progress_cb(f"WARNING: {os.path.basename(lora_path)} contains LLM adapter weights (Anima guidance says never to train these alongside a LoRA)")
 
@@ -1321,6 +1339,7 @@ def merge_checkpoints(
         unet_overrides = {}
         clip_overrides = {}
         vae_overrides = {}
+        convert_on = conversion_device(device_choice, memory_management.get_torch_device())
 
         if output_format != "same":
             if progress_cb:
@@ -1328,6 +1347,7 @@ def merge_checkpoints(
             _, unet_overrides = convert_module_tree_precision(
                 diffusion_a, output_format,
                 progress_cb=(lambda i, t, n: progress_cb(f"Quantizing ({i}/{t}): {n}")) if progress_cb else None,
+                layer_device=convert_on,
                 quant_input_dtype=torch.float32 if fp32 else torch.bfloat16,
                 quantize_text_stage=quantize_text_stage,
             )
@@ -1338,6 +1358,7 @@ def merge_checkpoints(
             _, clip_overrides = convert_module_tree_precision(
                 clip_a, clip_output_format,
                 progress_cb=(lambda i, t, n: progress_cb(f"Quantizing text encoder ({i}/{t}): {n}")) if progress_cb else None,
+                layer_device=convert_on,
                 skip_names=LLM_ADAPTER_MODULE_NAMES,
             )
 
@@ -1347,6 +1368,7 @@ def merge_checkpoints(
             _, vae_overrides = convert_module_tree_precision(
                 vae_a, vae_output_format,
                 progress_cb=(lambda i, t, n: progress_cb(f"Quantizing VAE ({i}/{t}): {n}")) if progress_cb else None,
+                layer_device=convert_on,
             )
 
         if progress_cb:

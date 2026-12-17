@@ -176,18 +176,19 @@ def _default_xp():
         return numpy
 
 
-def svd_factors(matrix, rank: int, *, clamp_quantile: float | None = 0.99, xp=None):
+def svd_factors(matrix, rank: int, *, clamp_quantile: float | None = None, xp=None):
     """``(up, down)`` for a delta matrix, by truncated SVD.
 
     All of the singular scale goes into `up`, which is what makes `alpha = rank`
     correct and the loader's `alpha / rank` factor exactly 1.
 
     `clamp_quantile` bounds both factors at that percentile of their combined
-    values. A checkpoint delta is not a trained adapter: it can carry a handful
-    of enormous singular directions that a trained LoRA never would, and
-    reproducing them faithfully is how an extraction ends up with burnt
-    highlights. Pass None to keep the decomposition exact -- the tests do, in
-    order to assert a known delta comes back unchanged.
+    values, as kohya's extractor does, against burnt highlights. It was 0.99
+    here up to 0.9.0 and is off now. What it cuts is the strongest directions,
+    which are the finetune: at rank 64, `anima-turbo-v1.2 - anima-base-v1.0`
+    came back with an error of 0.75 clamped and 0.17 exact. In pictures, the
+    exact LoRA was closer to the finetune on all three pairs tried (Anima turbo,
+    Anima aesthetic, WAI over Illustrious), and the clamped one burnt more.
     """
     if xp is None:
         xp = _default_xp()
@@ -589,7 +590,7 @@ def extraction_metadata(
     plan: ExtractionPlan,
     *,
     min_diff: float = 0.0,
-    clamp_quantile: float | None = 0.99,
+    clamp_quantile: float | None = None,
 ) -> dict[str, str]:
     """Provenance for the file we are about to write.
 
@@ -636,6 +637,9 @@ def extraction_metadata(
 #: the noise and three below the signal.
 DEFAULT_MIN_DIFF = 1e-5
 
+#: What the page's "Limit the strongest values" box and the API's `limit` ask for: see `svd_factors`.
+CLAMP_QUANTILE = 0.99
+
 #: How far past its expected rounding a decoded layer must have moved, as a
 #: ratio of squared sums. Measured on real files: rounding alone came to at
 #: most 1.22 of the estimate, and the smallest real change in an INT8 build
@@ -648,7 +652,7 @@ def extract_lora(
     output_path: str,
     *,
     min_diff: float = DEFAULT_MIN_DIFF,
-    clamp_quantile: float | None = 0.99,
+    clamp_quantile: float | None = None,
     device: str = "auto",
     progress_cb=None,
 ) -> dict[str, Any]:

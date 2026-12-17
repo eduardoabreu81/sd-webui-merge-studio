@@ -84,6 +84,23 @@ def _index_by_grouped_key(header: Mapping[str, Any]) -> dict[tuple[int, str], An
     return index
 
 
+def finer_tensors(path: str) -> dict[str, str]:
+    """{name inside the diffusion model: key in the file} of the tensors stored in F32 inside a file that mostly is not:
+    the norms and scales a BF16 or quantized build keeps at full precision. A loader that gives the whole model one
+    dtype rounds them."""
+    if diffusion_storage_code(path) in (None, "F32", "F64"):
+        return {}
+    header, _ = read_safetensors_header(path)
+    keys = [k for k, info in header.items() if k != "__metadata__" and isinstance(info, dict)]
+    bare = not any(_grouped_key(k) for k in keys)
+    found = {}
+    for key in keys:
+        component, name = _grouped_key(key) or ((_DIFFUSION_COMPONENT, key) if bare else (None, key))
+        if component == _DIFFUSION_COMPONENT and header[key].get("dtype") == "F32" and not _is_scale_tensor(key):
+            found[name] = key
+    return found
+
+
 def diffusion_storage_code(path: str) -> str | None:
     """The safetensors dtype code most of a checkpoint's diffusion-model
     weights are stored in, counted by element, or None when the header cannot

@@ -420,6 +420,14 @@ class SvdFactorsTests(unittest.TestCase):
         self.assertEqual(up.shape[1], 8)
         self.assertEqual(down.shape[0], 8)
 
+    def test_clamping_is_off_by_default(self):
+        # It cut the strongest directions of the finetune (svd_factors has the numbers).
+        import inspect
+        from merge_studio import lora_extract
+
+        for function in (lora_extract.svd_factors, lora_extract.extract_lora, lora_extract.extraction_metadata):
+            self.assertIsNone(inspect.signature(function).parameters["clamp_quantile"].default, function.__name__)
+
     def test_clamping_bounds_the_factors(self):
         from merge_studio.lora_extract import svd_factors
 
